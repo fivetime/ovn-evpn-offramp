@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 
 import pyroute2
+from pyroute2.netlink.exceptions import NetlinkDecodeError
 from pyroute2.netlink.exceptions import NetlinkError
 
 from ovn_evpn_edge import kernel
@@ -217,22 +218,178 @@ class KernelTestCase(unittest.TestCase):
             with self.subTest(method=method.__name__):
                 self.assertRaisesRegex(kernel.KernelError, DEVICE, method,
                                        unreachable)
-        error = NetlinkError(errno.EPERM)
-        for name, method, arg in (
-                ('get_addr', self.kernel.addresses, DEVICE),
-                ('get_routes', self.kernel.routes, DEVICE),
-                ('link_lookup', self.kernel.routes, DEVICE),
-                ('addr', self.kernel.add_address, V4),
-                ('addr', self.kernel.del_address, V4),
-                ('route', self.kernel.add_route, ROUTE),
-                ('route', self.kernel.replace_route, ROUTE),
-                ('route', self.kernel.del_route, ROUTE)):
-            with self.subTest(method=method.__name__, failing=name):
-                # create: pyroute2 resolves some of them in __getattr__.
-                with mock.patch.object(pyroute2.IPRoute, name, create=True,
-                                       side_effect=error) as failing:
-                    self.assertRaises(kernel.KernelError, method, arg)
-                failing.assert_called()
+        self.kernel.add_address(V6)
+        self.kernel.add_route(ROUTE)
+        for error in (NetlinkError(errno.EPERM),
+                      NetlinkDecodeError(ValueError('truncated')),
+                      OSError(errno.EMFILE, 'Too many open files')):
+            for name, method, arg in (
+                    ('get_addr', self.kernel.addresses, DEVICE),
+                    ('get_routes', self.kernel.routes, DEVICE),
+                    ('link_lookup', self.kernel.routes, DEVICE),
+                    ('addr', self.kernel.add_address, V4),
+                    ('addr', self.kernel.del_address, V4),
+                    ('get_routes', self.kernel.add_route, ROUTE),
+                    ('get_routes', self.kernel.replace_route, ROUTE),
+                    ('route', self.kernel.replace_route, ROUTE),
+                    ('route', self.kernel.del_route, ROUTE)):
+                with self.subTest(method=method.__name__, failing=name,
+                                  error=type(error).__name__):
+                    # create: pyroute2 resolves some of them in __getattr__.
+                    with mock.patch.object(pyroute2.IPRoute, name,
+                                           create=True,
+                                           side_effect=error) as failing:
+                        self.assertRaises(kernel.KernelError, method, arg)
+                    failing.assert_called()
+        with mock.patch.object(pyroute2, 'IPRoute',
+                               side_effect=OSError(errno.EMFILE, 'no')):
+            self.assertRaises(kernel.KernelError, self.kernel.routes, DEVICE)
+
+    def _cases(self):
+        """Return (our route, another next hop) for IPv4 and IPv6."""
+        v6, v4 = self._v4_and_v6_routes()
+        return ((v4, '100.64.0.3'), (v6, OTHER_VIA))
+
+    def _clear(self, dst):
+        """Delete every route to dst."""
+        command = ('ip', '-6' if ':' in dst else '-4', 'route', 'del', dst)
+        for _ in range(10):
+            if subprocess.run(command, capture_output=True).returncode:
+                break
+        self.assertEqual('', self._show(dst))
+
+    def _add_foreign(self, verb, route, *extra):
+        self._ip('route', verb, route.dst, *extra)
+        self.addCleanup(self._clear, route.dst)
+
+    def _multipath(self, route, other):
+        return ('proto', 'static', 'metric', '50',
+                'nexthop', 'via', route.via, 'dev', DEVICE,
+                'nexthop', 'via', other, 'dev', DEVICE)
+
+    def test_del_route_keeps_foreign_multipath_route(self):
+        for route, other in self._cases():
+            with self.subTest(dst=route.dst):
+                self._add_foreign('add', route,
+                                  *self._multipath(route, other))
+                before = self._show(route.dst)
+                for via in (route.via, other):
+                    self.kernel.del_route(
+                        model.Route(route.dst, via, DEVICE))
+                self.assertEqual(before, self._show(route.dst))
+
+    def test_del_route_keeps_foreign_route_with_same_next_hop(self):
+        for route, _ in self._cases():
+            with self.subTest(dst=route.dst):
+                self._add_foreign('add', route, 'via', route.via, 'dev',
+                                  DEVICE, 'proto', 'static', 'metric', '50')
+                before = self._show(route.dst)
+                self.kernel.del_route(route)
+                self.assertEqual(before, self._show(route.dst))
+
+    def test_del_route_removes_only_ours_beside_a_foreign_one(self):
+        for route, _ in self._cases():
+            with self.subTest(dst=route.dst):
+                self.kernel.add_route(route)
+                self._add_foreign('add', route, 'via', route.via, 'dev',
+                                  DEVICE, 'proto', 'static', 'metric', '50')
+                before = self._show(route.dst).splitlines(True)
+                foreign = [x for x in before if 'proto static' in x]
+                self.assertEqual(2, len(before))
+                self.assertEqual(1, len(foreign))
+                self.kernel.del_route(route)
+                self.assertEqual(foreign[0], self._show(route.dst))
+
+    def test_del_route_removes_ours_at_another_metric(self):
+        for route, _ in self._cases():
+            with self.subTest(dst=route.dst):
+                self._add_foreign('add', route, 'via', route.via, 'dev',
+                                  DEVICE, 'proto', '201', 'metric', '50')
+                self.kernel.del_route(route)
+                self.assertEqual('', self._show(route.dst))
+
+    def _assert_replace_refused(self, route):
+        before = self._show(route.dst)
+        self.assertRaises(kernel.RouteExists, self.kernel.replace_route, route)
+        self.assertEqual(before, self._show(route.dst))
+
+    def test_replace_route_refuses_when_a_foreign_route_exists(self):
+        for route, other in self._cases():
+            new = model.Route(route.dst, other, DEVICE)
+            foreign = ('via', route.via, 'dev', DEVICE, 'proto', 'static')
+            with self.subTest(dst=route.dst, existing='ours and foreign'):
+                self.kernel.add_route(route)
+                self._add_foreign('append', route, 'via', other, 'dev',
+                                  DEVICE, 'proto', 'static')
+                self._assert_replace_refused(new)
+                self._clear(route.dst)
+            for existing in (foreign, foreign + ('metric', '50'),
+                             self._multipath(route, other),
+                             ('proto', '201') + self._multipath(route,
+                                                                other)[2:]):
+                with self.subTest(dst=route.dst, existing=existing):
+                    self._add_foreign('add', route, *existing)
+                    self._assert_replace_refused(new)
+                    self._clear(route.dst)
+
+    def test_replace_route_keeps_the_metric_of_ours(self):
+        for route, other in self._cases():
+            with self.subTest(dst=route.dst):
+                self._add_foreign('add', route, 'via', route.via, 'dev',
+                                  DEVICE, 'proto', '201', 'metric', '50')
+                self.kernel.replace_route(
+                    model.Route(route.dst, other, DEVICE))
+                shown = self._show(route.dst)
+                self.assertEqual(1, len(shown.splitlines()))
+                self.assertIn(other, shown)
+                self.assertIn('metric 50', shown)
+
+    def test_route_exists_when_the_device_in_the_way_vanished(self):
+        self.kernel.add_address(V6)
+        self._ip('route', 'add', DST, 'dev', DEVICE)
+        with mock.patch.object(pyroute2.IPRoute, 'get_links', create=True,
+                               side_effect=NetlinkError(errno.ENODEV)):
+            self.assertRaisesRegex(kernel.RouteExists, r'dev #\d+',
+                                   self.kernel.add_route, ROUTE)
+
+    def _promote_secondaries(self, device, everywhere):
+        for name, value in ((DEVICE, device), ('all', everywhere)):
+            with open('/proc/sys/net/ipv4/conf/%s/promote_secondaries'
+                      % name, 'w') as f:
+                f.write(value)
+
+    def test_del_address_refuses_to_take_secondaries_along(self):
+        self._promote_secondaries('0', '0')
+        secondary = model.Address(DEVICE, '100.64.0.9/15')
+        self.kernel.add_address(V4)
+        self.kernel.add_address(secondary)
+        self.assertRaisesRegex(kernel.KernelError, '100.64.0.9/15',
+                               self.kernel.del_address, V4)
+        self.assertEqual({V4, secondary}, self.kernel.addresses(DEVICE))
+        # A secondary takes nothing along, nor does another prefix length.
+        other = model.Address(DEVICE, '100.64.0.10/24')
+        self.kernel.add_address(other)
+        self.kernel.del_address(secondary)
+        self.kernel.del_address(V4)
+        self.assertEqual({other}, self.kernel.addresses(DEVICE))
+
+    def test_del_address_with_promote_secondaries(self):
+        secondary = model.Address(DEVICE, '100.64.0.9/15')
+        for device, everywhere in (('1', '0'), ('0', '1')):
+            with self.subTest(device=device, all=everywhere):
+                self._promote_secondaries(device, everywhere)
+                self.kernel.add_address(V4)
+                self.kernel.add_address(secondary)
+                self.kernel.del_address(V4)
+                self.assertEqual({secondary}, self.kernel.addresses(DEVICE))
+                self.kernel.del_address(secondary)
+
+    def test_add_address_refuses_another_prefix_length(self):
+        other = model.Address(DEVICE, '2001:db8:ef28:2a00:2:1:0:1/64')
+        self.kernel.add_address(other)
+        self.assertRaisesRegex(kernel.KernelError, other.cidr,
+                               self.kernel.add_address, V6)
+        self.assertEqual({other}, self.kernel.addresses(DEVICE))
 
     def test_connected_routes_not_listed(self):
         self.kernel.add_address(V4)

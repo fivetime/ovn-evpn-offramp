@@ -17,6 +17,7 @@ import ipaddress
 import socket
 
 import pyroute2
+from pyroute2.netlink.exceptions import NetlinkDecodeError
 from pyroute2.netlink.exceptions import NetlinkError
 
 from ovn_evpn_edge import model
@@ -28,6 +29,7 @@ ROUTE_PROTO = 201
 _MAIN_TABLE = 254
 _SCOPE_UNIVERSE = 0
 _UNICAST = 1
+_IFA_F_SECONDARY = 0x01
 _ROUTE_TYPES = {1: 'unicast', 6: 'blackhole', 7: 'unreachable',
                 8: 'prohibit'}
 
@@ -48,8 +50,8 @@ class RouteExists(KernelError):
 def _netlink(device, action):
     """Open netlink and look the device up.
 
-    Netlink errors leave this block as KernelError, with a message built from
-    the device and the action.
+    Netlink and operating system errors leave this block as KernelError, with
+    a message built from the device and the action.
 
     :returns: the IPRoute object and the index of the device.
     """
@@ -59,10 +61,12 @@ def _netlink(device, action):
             if not indexes:
                 raise DeviceNotFound('%s: no such device' % device)
             yield ipr, indexes[0]
-    except NetlinkError as e:
-        message = '%s: cannot %s: %s' % (device, action, e)
+    except (NetlinkError, NetlinkDecodeError, OSError) as e:
+        # NetlinkDecodeError keeps the cause in an attribute only.
+        message = '%s: cannot %s: %s' % (device, action,
+                                         getattr(e, 'exception', e))
         # The device went away after the lookup.
-        if e.code == errno.ENODEV:
+        if isinstance(e, NetlinkError) and e.code == errno.ENODEV:
             raise DeviceNotFound(message) from e
         raise KernelError(message) from e
 
@@ -81,6 +85,42 @@ def _address_args(address):
     iface = ipaddress.ip_interface(address.cidr)
     return {'address': iface.ip.compressed,
             'prefixlen': iface.network.prefixlen}
+
+
+def _interfaces(ipr, index, **filters):
+    """Yield (interface, message) for the addresses of a device."""
+    for message in ipr.get_addr(index=index, **filters):
+        # IFA_ADDRESS is the peer on a point-to-point address.
+        ip = (message.get_attr('IFA_LOCAL') or
+              message.get_attr('IFA_ADDRESS'))
+        yield ipaddress.ip_interface(
+            '%s/%d' % (ip, message['prefixlen'])), message
+
+
+def _promotes_secondaries(device):
+    for name in ('all', device):
+        with open('/proc/sys/net/ipv4/conf/%s/promote_secondaries'
+                  % name) as f:
+            if int(f.read()):
+                return True
+    return False
+
+
+def _lost_secondaries(ipr, index, iface):
+    """Return the addresses the kernel would delete along with iface."""
+    primary = False
+    secondaries = []
+    for other, message in _interfaces(ipr, index, family=socket.AF_INET):
+        secondary = message['flags'] & _IFA_F_SECONDARY
+        if other == iface:
+            primary = not secondary
+        # The kernel compares the peer address, where there is one.
+        elif (secondary and
+              message['prefixlen'] == iface.network.prefixlen and
+              ipaddress.ip_address(message.get_attr('IFA_ADDRESS'))
+              in iface.network):
+            secondaries.append(other.compressed)
+    return secondaries if primary else []
 
 
 def _route_args(route, index):
@@ -105,13 +145,39 @@ def _main_routes(ipr, family):
             message['dst_len']), strict=False), message
 
 
+def _routes_to(ipr, args):
+    """Return the main-table routes to exactly the destination in args."""
+    wanted = ipaddress.ip_network(args['dst'])
+    return [message
+            for dst, message in _main_routes(ipr, args['family'])
+            if dst == wanted]
+
+
+def _is_single_path(message, index):
+    """Whether the message is a route through one next hop on the device."""
+    return (message['type'] == _UNICAST and
+            not message.get_attr('RTA_MULTIPATH') and
+            message.get_attr('RTA_OIF') == index and
+            message.get_attr('RTA_GATEWAY') is not None)
+
+
 def _is_route(message, index, via):
     """Whether the message is the single-path route through via."""
-    if message['type'] != _UNICAST or message.get_attr('RTA_MULTIPATH'):
-        return False
-    gateway = message.get_attr('RTA_GATEWAY')
-    return (message.get_attr('RTA_OIF') == index and gateway is not None and
-            ipaddress.ip_address(gateway) == ipaddress.ip_address(via))
+    return (_is_single_path(message, index) and
+            ipaddress.ip_address(message.get_attr('RTA_GATEWAY')) ==
+            ipaddress.ip_address(via))
+
+
+def _metric(message):
+    return message.get_attr('RTA_PRIORITY') or 0
+
+
+def _device_name(ipr, index):
+    """Name a device for an error message; it may be gone by now."""
+    try:
+        return ipr.get_links(index)[0].get_attr('IFLA_IFNAME')
+    except (NetlinkError, IndexError):
+        return '#%d' % index
 
 
 def _describe(ipr, message):
@@ -121,10 +187,14 @@ def _describe(ipr, message):
         if gateway is not None:
             words.append('via %s' % gateway)
         if oif is not None:
-            words.append('dev %s' % ipr.get_links(oif)[0].get_attr(
-                'IFLA_IFNAME'))
-    words.append('metric %d' % (message.get_attr('RTA_PRIORITY') or 0))
+            words.append('dev %s' % _device_name(ipr, oif))
+    words.append('proto %d metric %d' % (message['proto'], _metric(message)))
     return ' '.join(words)
+
+
+def _route_exists(ipr, device, action, existing):
+    return RouteExists('%s: cannot %s, there is: %s' % (
+        device, action, ', '.join(_describe(ipr, m) for m in existing)))
 
 
 def _refuse_other_routes(ipr, args, index, device, action):
@@ -137,16 +207,12 @@ def _refuse_other_routes(ipr, args, index, device, action):
               the destination has no route.
     :raises RouteExists: there is any other route.
     """
-    wanted = ipaddress.ip_network(args['dst'])
-    existing = [message
-                for dst, message in _main_routes(ipr, args['family'])
-                if dst == wanted]
+    existing = _routes_to(ipr, args)
     if not existing:
         return False
     if len(existing) == 1 and _is_route(existing[0], index, args['gateway']):
         return True
-    raise RouteExists('%s: cannot %s, there is: %s' % (
-        device, action, ', '.join(_describe(ipr, m) for m in existing)))
+    raise _route_exists(ipr, device, action, existing)
 
 
 def _next_hops(message):
@@ -168,14 +234,9 @@ class Kernel:
         """Return the global addresses of the device."""
         addresses = set()
         with _netlink(device, 'list addresses') as (ipr, index):
-            for message in ipr.get_addr(index=index):
+            for iface, message in _interfaces(ipr, index):
                 if message['scope'] != _SCOPE_UNIVERSE:
                     continue
-                # IFA_ADDRESS is the peer on a point-to-point address.
-                ip = (message.get_attr('IFA_LOCAL') or
-                      message.get_attr('IFA_ADDRESS'))
-                iface = ipaddress.ip_interface(
-                    '%s/%d' % (ip, message['prefixlen']))
                 if not iface.is_link_local:
                     addresses.add(model.Address(device, iface.compressed))
         return addresses
@@ -197,14 +258,46 @@ class Kernel:
         return routes
 
     def add_address(self, address):
+        """Add the address. Nothing is done if it is there already.
+
+        :raises KernelError: also if the address is on the device with another
+                             prefix length.
+        """
         action = 'add address %s' % address.cidr
         with _netlink(address.device, action) as (ipr, index):
-            with _ignore(errno.EEXIST):
-                ipr.addr('add', index=index, **_address_args(address))
+            args = _address_args(address)
+            try:
+                ipr.addr('add', index=index, **args)
+            except NetlinkError as e:
+                if e.code != errno.EEXIST:
+                    raise
+                wanted = ipaddress.ip_interface(address.cidr)
+                found = [iface for iface, _ in _interfaces(ipr, index)
+                         if iface.ip == wanted.ip]
+                if wanted not in found:
+                    raise KernelError('%s: cannot %s, there is: %s' % (
+                        address.device, action,
+                        ', '.join(i.compressed for i in found) or e)) from e
 
     def del_address(self, address):
+        """Delete the address. Nothing is done if it is not there.
+
+        As always when an address goes, the kernel also drops the routes that
+        depend on it, whoever added them. Other addresses are never dropped:
+
+        :raises KernelError: deleting this IPv4 primary address would delete
+                             its secondaries too (promote_secondaries is off).
+        """
         action = 'delete address %s' % address.cidr
         with _netlink(address.device, action) as (ipr, index):
+            iface = ipaddress.ip_interface(address.cidr)
+            if iface.version == 4:
+                lost = _lost_secondaries(ipr, index, iface)
+                if lost and not _promotes_secondaries(address.device):
+                    raise KernelError(
+                        '%s: cannot %s, promote_secondaries is off and this '
+                        'would also delete %s'
+                        % (address.device, action, ', '.join(lost)))
             with _ignore(errno.EADDRNOTAVAIL):
                 ipr.addr('del', index=index, **_address_args(address))
 
@@ -232,20 +325,42 @@ class Kernel:
                         route.device, action, e)) from e
 
     def replace_route(self, route):
-        """Add the route, or overwrite what is installed for its destination.
+        """Add the route, or change the next hop of the one the agent owns.
 
-        This takes over a route to the same destination whoever added it, also
-        one on another device or without a next hop, which routes() does not
-        list. Only call it when the route installed for the destination is one
-        the agent owns; otherwise use add_route().
+        The route installed for the destination is only replaced if it is the
+        only one, has one next hop on the device and has our protocol number.
+
+        :raises RouteExists: any other route to the destination is installed.
         """
         action = 'replace route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
-            ipr.route('replace', proto=ROUTE_PROTO,
-                      **_route_args(route, index))
+            args = _route_args(route, index)
+            existing = _routes_to(ipr, args)
+            if not existing:
+                # Exclusive, should somebody add one since we looked.
+                ipr.route('add', proto=ROUTE_PROTO, **args)
+            elif (len(existing) == 1 and
+                  existing[0]['proto'] == ROUTE_PROTO and
+                  _is_single_path(existing[0], index)):
+                # Another metric would add a route instead of replacing it.
+                ipr.route('replace', proto=ROUTE_PROTO,
+                          priority=_metric(existing[0]), **args)
+            else:
+                raise _route_exists(ipr, route.device, action, existing)
 
     def del_route(self, route):
+        """Delete the route the agent added.
+
+        Only a route with our protocol number and exactly this destination,
+        single next hop and device is deleted. Anything else is left alone.
+        """
         action = 'delete route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
-            with _ignore(errno.ESRCH):
-                ipr.route('del', **_route_args(route, index))
+            args = _route_args(route, index)
+            # The kernel matches a delete request loosely, so look first.
+            for message in _routes_to(ipr, args):
+                if (message['proto'] == ROUTE_PROTO and
+                        _is_route(message, index, route.via)):
+                    with _ignore(errno.ESRCH):
+                        ipr.route('del', proto=ROUTE_PROTO,
+                                  priority=_metric(message), **args)
