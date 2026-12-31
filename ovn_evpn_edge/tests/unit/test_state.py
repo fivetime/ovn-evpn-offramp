@@ -104,6 +104,21 @@ class TestState(unittest.TestCase):
             'not an object': b'[]',
             'missing field': json.dumps(missing_field).encode(),
         }
+        address = {'device': 'br-ex', 'cidr': '192.0.2.1/24'}
+        route = {'device': 'br-ex', 'dst': '2001:db8:1::/64',
+                 'via': '2001:db8::2'}
+        for name, field, item in (
+                ('cidr', 'addresses', dict(address, cidr='192.0.2.1/33')),
+                ('empty cidr', 'addresses', dict(address, cidr='')),
+                ('dst', 'routes', dict(route, dst='2001:db8:1::1/64')),
+                ('via', 'routes', dict(route, via='gateway')),
+                ('families', 'routes', dict(route, via='192.0.2.2')),
+                ('network', 'networks', 'default')):
+            # One bad entry beside good ones.
+            good = {'addresses': [address], 'routes': [route],
+                    'networks': ['192.0.2.0/24']}
+            good[field] = good[field] + [item]
+            contents['bad ' + name] = json.dumps(dict(valid, **good)).encode()
         wrong = {
             'addresses': [['br-ex', 1]],
             'routes': [['2001:db8::/64', 'br-ex']],

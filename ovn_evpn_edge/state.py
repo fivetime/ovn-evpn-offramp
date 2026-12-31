@@ -16,6 +16,7 @@ or cannot be used means that the agent owns nothing.
 """
 
 import dataclasses
+import ipaddress
 import json
 import os
 import tempfile
@@ -38,6 +39,22 @@ def _parse_objects(cls, items):
         _check(item, dict)
         objects.add(cls(**{name: _check(item[name], str) for name in fields}))
     return objects
+
+
+def _check_values(addresses, routes, networks):
+    """Check what a hand-edited file may have wrong.
+
+    :raises ValueError: something is not an address or network.
+    """
+    for address in addresses:
+        ipaddress.ip_interface(address.cidr)
+    for route in routes:
+        dst = ipaddress.ip_network(route.dst)
+        if ipaddress.ip_address(route.via).version != dst.version:
+            raise ValueError('next hop of another address family in %r'
+                             % (route,))
+    for network in networks:
+        ipaddress.ip_network(network)
 
 
 def _dump_objects(objects):
@@ -95,6 +112,7 @@ class State:
         self.routes = _parse_objects(model.Route, data['routes'])
         self.networks = {_check(network, str)
                          for network in _check(data['networks'], list)}
+        _check_values(self.addresses, self.routes, self.networks)
         self.missing_since = {
             key: _check(since, (int, float))
             for key, since in _check(data['missing_since'], dict).items()}
