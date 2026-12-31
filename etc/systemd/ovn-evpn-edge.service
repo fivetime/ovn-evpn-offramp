@@ -8,9 +8,16 @@ Type=simple
 ExecStart=/opt/ovn-evpn-edge/bin/ovn-evpn-edge --config-file /etc/ovn-evpn-edge/ovn-evpn-edge.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+# A reload before the agent has set up its signal handlers ends it.
+RestartForceExitStatus=SIGHUP
+# Let a running vtysh finish: the agent must know what it has added.
+KillMode=mixed
 User=root
 SupplementaryGroups=frrvty
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
 StateDirectory=ovn-evpn-edge
+
+[Install]
+WantedBy=multi-user.target

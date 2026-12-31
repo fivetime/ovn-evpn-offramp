@@ -215,6 +215,42 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual([], self.k.writes)
         self.assertEqual(D.networks, self.f.all_networks)
 
+    def test_frr_only_uses_the_nb_data_of_the_last_full_run(self):
+        # A new pool: its address must come before its network.
+        a = self._converged()
+        first, *others = self.nb.snap.routers
+        port = model.RouterPort('lrp-pool', ('192.0.2.5/24',))
+        route = model.StaticRoute('0.0.0.0/0', '192.0.2.1', True)
+        self.nb.snap = model.Snapshot(
+            (dataclasses.replace(
+                first, ports=first.ports + (port,),
+                static_routes=first.static_routes + (route,)), *others),
+            {**self.nb.snap.external_ports,
+             'lrp-pool': nb_fixture.EXTERNAL_SWITCH})
+        report = a.reconcile_once(frr_only=True)
+        self.assertTrue(report.nb_synced)
+        self.assertEqual([], self._writes())
+        a.reconcile_once()
+        self.assertEqual(['add_address'], [n for n, _ in self.k.writes])
+        self.assertEqual([('add_network', '192.0.2.0/24')], self.f.writes)
+
+    def test_frr_only_before_the_first_full_run_knows_nothing(self):
+        report = self._agent().reconcile_once(frr_only=True)
+        self.assertIsNone(report.desired)
+        self.assertFalse(report.nb_synced)
+        self.assertEqual([], self._writes())
+
+    def test_frr_only_after_nb_is_back_does_not_trust_old_data(self):
+        a = self._converged()
+        self.nb.synced_value = False
+        a.reconcile_once()
+        self.nb.synced_value = True
+        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        a.reconcile_once()
+        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+        self.nb.synced_value = False
+        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+
     def test_nb_never_synced_does_nothing(self):
         self._converged()
         self.nb.synced_value = False

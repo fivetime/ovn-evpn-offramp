@@ -54,6 +54,8 @@ def install_signal_handlers(a):
 
 
 def _format_time(timestamp, now):
+    if timestamp is None:
+        return 'unknown'
     text = datetime.datetime.fromtimestamp(timestamp).astimezone().isoformat(
         timespec='seconds')
     return '%s (%d s ago)' % (text, now - timestamp)
@@ -70,6 +72,20 @@ def _format_objects(name, objects):
                                for entry in objects.get(kind, ())])
 
 
+def _format_run(report):
+    """Format what full and FRR-only runs have in common.
+
+    Fields may be missing, if another version of the agent wrote the report.
+    """
+    mode = {True: 'enforce', False: 'observe'}.get(report.get('enforce'))
+    nb_synced = {True: 'true', False: 'false'}.get(report.get('nb_synced'))
+    lines = ['mode: %s' % (mode or 'unknown'),
+             'nb_synced: %s' % (nb_synced or 'unknown')]
+    for name in _LISTS:
+        lines += _format_list(name, report.get(name) or ())
+    return lines
+
+
 def format_status(report, now, owned=None):
     """Format the report in a state file for people.
 
@@ -77,27 +93,23 @@ def format_status(report, now, owned=None):
     :param owned: what the agent has added, as lists of strings under
                   'addresses', 'routes' and 'networks'.
     """
-    lines = []
-    if 'time' in report:
-        lines += ['time: %s' % _format_time(report['time'], now),
-                  'mode: %s' % ('enforce' if report['enforce'] else
-                                'observe'),
-                  'nb_synced: %s' % str(report['nb_synced']).lower()]
-        for name in _LISTS:
-            lines += _format_list(name, report[name])
-        if report['desired'] is None:
+    check = report.get('frr_check')
+    if set(report) - {'frr_check'}:
+        lines = ['time: %s' % _format_time(report.get('time'), now),
+                 *_format_run(report)]
+        if report.get('desired') is None:
             lines.append('desired: not known yet')
         else:
             lines += _format_objects('desired', report['desired'])
-        lines += _format_objects('actual', report['actual'])
+        lines += _format_objects('actual', report.get('actual') or {})
     else:
-        lines.append('no report of a full reconciliation yet')
+        lines = ['no report of a full reconciliation yet']
     if owned is not None:
         lines += _format_objects('owned', owned)
-    check = report.get('frr_check')
     if check:
-        lines.append('frr_check: %s' % _format_time(check['time'], now))
-        lines += _format_list('frr_check errors', check['errors'])
+        # A later run that only looked at the networks in FRR.
+        lines.append('frr_check: %s' % _format_time(check.get('time'), now))
+        lines += ['  ' + line for line in _format_run(check)]
     return '\n'.join(lines)
 
 

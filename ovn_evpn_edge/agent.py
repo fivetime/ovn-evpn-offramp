@@ -93,8 +93,10 @@ class Agent:
             state.State.load(conf.state_file), now=now)
         # Held during a reconciliation.
         self._lock = threading.Lock()
-        # The last contents of the OVN NB database seen by this process.
+        # The last contents of the OVN NB database seen by this process, and
+        # whether the last full reconciliation could take them.
         self._snapshot = None
+        self._snapshot_current = False
 
         # Requests to the loop. Each is a flag that is set first, and then an
         # item in the queue to wake the loop up. A signal handler may
@@ -129,10 +131,16 @@ class Agent:
     # Work
 
     def reconcile_once(self, frr_only=False):
-        """Reconcile now and return the Report."""
+        """Reconcile now and return the Report.
+
+        With frr_only the NB data of the last full run is used. A network of
+        a new pool is thus never announced before its address is added.
+        """
         with self._lock:
             options = self.options
-            nb_synced = self._update_snapshot()
+            if not frr_only:
+                self._snapshot_current = self._update_snapshot()
+            nb_synced = self._snapshot_current and self.nb.synced()
             desired = None
             if self._snapshot is not None:
                 desired = model.compute_desired(self._snapshot,

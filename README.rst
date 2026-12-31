@@ -41,13 +41,11 @@ Copy ``etc/ovn-evpn-edge.conf.sample`` to
 override file permissions, so root must own the files it reads, such as the
 private key.
 
-Copy ``etc/systemd/ovn-evpn-edge.service`` to ``/etc/systemd/system``. The unit
-has no ``[Install]`` section, so ``systemctl enable`` does not work; this
-starts the agent at boot instead::
+Copy ``etc/systemd/ovn-evpn-edge.service`` to ``/etc/systemd/system``, then
+start the agent, now and at every boot::
 
     systemctl daemon-reload
-    systemctl add-wants multi-user.target ovn-evpn-edge.service
-    systemctl start ovn-evpn-edge
+    systemctl enable --now ovn-evpn-edge
 
 See what the agent found and what it would do or has done with::
 

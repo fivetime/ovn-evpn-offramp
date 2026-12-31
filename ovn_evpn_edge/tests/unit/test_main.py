@@ -31,6 +31,9 @@ ETC = os.path.join(os.path.dirname(__file__), '../../../etc')
 SAMPLE = os.path.join(ETC, 'ovn-evpn-edge.conf.sample')
 UNIT = os.path.join(ETC, 'systemd/ovn-evpn-edge.service')
 
+LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
+         'conflicts', 'errors', 'problems')
+
 DOCUMENTATION = [ipaddress.ip_network(prefix) for prefix in (
     '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32')]
 
@@ -186,23 +189,48 @@ class TestStatus(MainTestCase):
             self.t).astimezone().isoformat(timespec='seconds'), check)
         self.assertIn('frr is down', check)
 
+        # FRR has restarted and forgotten a network.
+        self.f.down = False
+        lost = min(self.f.all_networks)
+        self.f.all_networks.discard(lost)
+        a.reconcile_once(frr_only=True)
+        _, out, _ = self._main('status')
+        check = out[out.index('frr_check:'):]
+        self.assertRegex(check, r'(?m)^  added: 1\n +- %s$' % re.escape(lost))
+        self.assertIn('  mode: enforce\n  nb_synced: true\n', check)
+        for name in LISTS:
+            self.assertIn('  %s: ' % name, check)
+
     def test_format_status_shows_conflicts_errors_and_pending(self):
-        lists = ('added', 'deleted', 'would_add', 'would_delete', 'held',
-                 'refused', 'conflicts', 'errors', 'problems')
         report = {'time': 1000, 'enforce': False, 'nb_synced': False,
                   'desired': None, 'actual': {}}
         report.update({name: ['one %s' % name, 'two %s' % name]
-                       for name in lists})
+                       for name in LISTS})
         text = main.format_status(report, 1042)
         self.assertIn('(42 s ago)', text)
         self.assertIn('mode: observe', text)
         self.assertIn('nb_synced: false', text)
-        for name in lists:
+        for name in LISTS:
             self.assertRegex(text, r'(?m)^%s: 2\n.*one %s\n.*two %s$'
                              % (name, name, name))
 
     def test_format_status_without_a_report(self):
         self.assertIn('no report', main.format_status({}, 0))
+
+    def test_format_status_with_missing_fields(self):
+        # Written by another version of the agent.
+        text = main.format_status(
+            {'time': 1000, 'errors': ['boom'],
+             'frr_check': {'added': ['a network']}}, 1042)
+        self.assertIn('(42 s ago)', text)
+        self.assertIn('mode: unknown', text)
+        self.assertIn('nb_synced: unknown', text)
+        self.assertIn('added: 0', text)
+        self.assertIn('- boom', text)
+        self.assertIn('frr_check: unknown', text)
+        self.assertIn('- a network', text)
+        self.assertIn('mode: observe',
+                      main.format_status({'enforce': False}, 0))
 
 
 DEVICE_CIDR = nb_fixture.V4GW + '/15'
@@ -236,6 +264,22 @@ class TestSamples(test_agent.AgentTestCase):
                 interface.network.subnet_of(prefix)
                 for prefix in DOCUMENTATION), interface)
 
+    def test_no_site_addresses_in_package(self):
+        # In two parts each, as this file is looked at too.
+        site = re.compile('2400:' '2410|42389' '29166', re.IGNORECASE)
+        top = os.path.abspath(os.path.join(ETC, '..'))
+        paths = [os.path.join(top, name) for name in os.listdir(top)]
+        paths = [path for path in paths if os.path.isfile(path)]
+        for name in ('etc', 'ovn_evpn_edge'):
+            for directory, _, names in os.walk(os.path.join(top, name)):
+                paths += [os.path.join(directory, name) for name in names
+                          if not name.endswith('.pyc')]
+        self.assertIn(os.path.abspath(SAMPLE), paths)
+        self.assertIn(os.path.abspath(nb_fixture.__file__), paths)
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIsNone(site.search(self._read(path)))
+
     def test_sample_config_has_every_option_with_a_comment(self):
         lines = self._read(SAMPLE).splitlines()
         for opt in (config.default_opts + config.ovn_opts +
@@ -264,5 +308,8 @@ class TestSamples(test_agent.AgentTestCase):
                 'CapabilityBoundingSet': 'CAP_NET_ADMIN',
                 'AmbientCapabilities': 'CAP_NET_ADMIN',
                 'NoNewPrivileges': 'yes',
-                'StateDirectory': 'ovn-evpn-edge'}},
+                'StateDirectory': 'ovn-evpn-edge',
+                'KillMode': 'mixed',
+                'RestartForceExitStatus': 'SIGHUP'},
+            'Install': {'WantedBy': 'multi-user.target'}},
             {name: dict(unit[name]) for name in unit.sections()})
