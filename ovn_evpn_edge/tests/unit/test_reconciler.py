@@ -476,19 +476,33 @@ class TestReconciler(unittest.TestCase):
         self._run()
         self.assertEqual(D.networks, self.st.networks)
 
-    def test_frr_networks_error_means_no_frr_writes_and_keeps_timers(self):
+    def test_frr_networks_error_means_no_frr_writes_but_timers_run(self):
         self._converge()
         self._run(without(D, N4), at=0)
         self.assertEqual({repr(N4): 0}, self.st.missing_since)
         self.f.all_networks.discard(N4B)
         with mock.patch.object(self.f, 'networks',
                                side_effect=frr.FrrError('no bgp')):
-            for desired in (without(D, N4), D, without(D, N4, N6)):
-                report = self._run(desired, at=self.t + 31)
+            for t, desired, timers in (
+                    (31, without(D, N4), {repr(N4): 0}),
+                    (62, without(D, N4, N6), {repr(N4): 0, repr(N6): 62}),
+                    (93, without(D, N6), {repr(N6): 62}),
+                    (124, D, {})):
+                report = self._run(desired, at=t)
                 self._assert_mentions('no bgp', report.errors)
-                self.assertEqual({repr(N4): 0}, self.st.missing_since)
+                self.assertEqual(timers, self.st.missing_since)
         self.assertEqual([], self._writes())
         self.assertEqual(D.networks, self.st.networks)
+
+    def test_network_wanted_again_during_frr_outage_clears_its_timer(self):
+        self._converge()
+        self._run(without(D, N4), at=0)
+        self.f.down = True
+        self._run_through(D, 60, 3600)
+        self.f.down = False
+        report = self._run(without(D, N4), at=3660)
+        self.assertEqual([], self._writes())
+        self._assert_mentions(N4, report.held)
 
     # Reporting
 
@@ -650,14 +664,24 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual([], self._writes())
         self._assert_mentions(repr(R1), report.held)
 
-    def test_gap_restarts_bulk_timer_while_frr_is_down(self):
-        # Unwanted networks then count at once, without a hold.
-        self.st.networks = {N4, N4B, N6, '192.0.2.0/24'}
-        self.f.down = True
-        self._run(NOTHING, at=0)
+    def test_gap_restarts_bulk_timer_without_hold(self):
+        self._converge()
+        self._run(NOTHING, at=0, hold_time=0)
         self.assertEqual(0, self.st.bulk_since)
-        self.assertEqual(4, len(self._run(NOTHING, at=1000).refused))
+        report = self._run(NOTHING, at=1000, hold_time=0)
+        self.assertEqual(8, len(report.refused))
         self.assertEqual(1000, self.st.bulk_since)
+
+    def test_guard_gap_can_be_longer_than_the_run_interval(self):
+        desired = without(D, R1)
+        self._converge()
+        self._run(desired, at=0)
+        # The default is shorter than this interval.
+        self.assertEqual(1, len(self._run(desired, at=300).held))
+        self.assertEqual({repr(R1): 300}, self.st.missing_since)
+        self.assertEqual([], self._writes())
+        report = self._run(desired, at=600, guard_gap=900)
+        self.assertEqual([repr(R1)], report.deleted)
 
     def test_frr_only_run_evaluates_guards(self):
         self._converge()

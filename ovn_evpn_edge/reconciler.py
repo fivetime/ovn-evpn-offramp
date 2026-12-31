@@ -21,7 +21,8 @@ the agent is ever deleted, and only if all of these agree:
 * what replaces it, if anything does, is installed.
 
 Only time in which the guards were evaluated counts for the two timers: after
-a gap of more than GUARD_GAP seconds they start over.
+a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
+they start over.
 """
 
 import dataclasses
@@ -39,7 +40,7 @@ LOG = logging.getLogger(__name__)
 BULK_MIN = 3
 BULK_PERSIST = 600
 # Seconds between two runs that evaluate the delete guards, after which
-# nothing is known about the time in between.
+# nothing is known about the time in between; the default of run().
 GUARD_GAP = 180
 
 # In the order of adding; deletes go the other way round. These are also the
@@ -160,7 +161,7 @@ class Reconciler:
         self._logged = {False: {}, True: {}}
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
-            frr_only=False):
+            frr_only=False, guard_gap=GUARD_GAP):
         """Reconcile once and save the state file.
 
         Errors of the kernel, of FRR and of saving the state are reported,
@@ -177,6 +178,9 @@ class Reconciler:
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
         :param frr_only: leave the kernel alone, only look at the networks.
+        :param guard_gap: seconds without an evaluation of the delete guards
+                          after which their timers start over; must be longer
+                          than the interval between runs.
         :returns: a Report. The state file has that of the last full run,
                   and under 'frr_check' that of a later frr_only run.
         """
@@ -205,7 +209,7 @@ class Reconciler:
                                           key=repr)
                         if self._configured(obj, devices)]
             if enforce:
-                self._start_guards(report.time)
+                self._start_guards(report.time, guard_gap)
                 if self._delete_unwanted(unwanted, wanted, actual, devices,
                                          hold_time, report):
                     # What was in the way of an addition may be gone.
@@ -356,10 +360,10 @@ class Reconciler:
 
     # Deleting
 
-    def _start_guards(self, now):
+    def _start_guards(self, now, guard_gap):
         """Start the timers over if the guards were not evaluated lately."""
         checked = self.state.guard_checked
-        if checked is None or not now - checked <= GUARD_GAP:
+        if checked is None or not now - checked <= guard_gap:
             self.state.missing_since.clear()
             self.state.bulk_since = None
         self.state.guard_checked = now
@@ -372,7 +376,7 @@ class Reconciler:
                          deletion.
         :returns: whether something is gone from the kernel.
         """
-        due = self._due(unwanted, actual, hold_time, report)
+        due = self._due(unwanted, hold_time, report)
         # Objects on unconfigured devices cannot be deleted: leave them out.
         total = sum(self._configured(obj, devices)
                     for kind in _KINDS for obj in self._owned(kind))
@@ -438,27 +442,20 @@ class Reconciler:
                 return new
         return None
 
-    def _due(self, unwanted, actual, hold_time, report):
+    def _due(self, unwanted, hold_time, report):
         """Update the hold timers and return what has passed the hold time.
 
-        The timers do not depend on what this run can delete: with frr_only,
-        the result has kernel objects too, so that the bulk guard sees them.
-        If FRR failed, the network timers stay as they are and every unwanted
-        network counts, again for the bulk guard.
+        The timers do not depend on what this run can list or delete: with
+        frr_only the result has kernel objects too, and if FRR failed it has
+        networks, so that the bulk guard sees them. Without the networks of
+        FRR, a network is unwanted only if it is not desired.
         """
         timers = self.state.missing_since
-        frr_failed = actual.objects('networks') is None
-        still = {repr(obj) for _, obj in unwanted}
-        if frr_failed:
-            still |= {repr(network) for network in self.state.networks}
-        for key in set(timers) - still:
+        for key in set(timers) - {repr(obj) for _, obj in unwanted}:
             del timers[key]
 
         due = []
         for kind, obj in unwanted:
-            if kind == 'networks' and frr_failed:
-                due.append((kind, obj))
-                continue
             # Not later than now, should the clock have been set back.
             since = min(timers.get(repr(obj), report.time), report.time)
             timers[repr(obj)] = since
