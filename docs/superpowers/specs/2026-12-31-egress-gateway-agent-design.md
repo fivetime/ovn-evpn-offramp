@@ -1,0 +1,264 @@
+# ovn-evpn-edge:出口网关自动配置 agent 设计
+
+日期:2026-12-31
+状态:待批准
+
+## 1. 意图
+
+出口网关 100.64.0.14(VNI 14)是租户网络进出的唯一通道。现在每新增一个带
+外部网关的路由器(IPv6 租户子网)或一个浮动 IP 地址池,都要人工改网关的
+netplan 和 FRR 配置。本项目把 `ovn-bgp-agent` 的 fork 精简改造成只做一件事
+的 agent:订阅 OVN NB 数据库,自动维护网关上这些随租户变化的配置。
+
+## 2. 现状(2026-12-31 实测)
+
+网关上手工维护、随租户变化的内容只有三类:
+
+| 类别 | 现在的写法 | 位置 |
+|---|---|---|
+| 地址池网关地址 | `br-ext` 上的 `100.64.0.1/15`、`203.0.113.1/24`、`2001:db8:ef28:2a00:2:1::1/96` | netplan |
+| 租户 IPv6 子网路由 | `…:2:2:1:0/112 via …:2:1:0:1095`、`…:2:2:4:0/112 via …:2:1:0:1258` | netplan |
+| BGP 宣告 | `network 100.64.0.0/15`、`network 203.0.113.0/24`、IPv6 汇总 `…:2::/80`(配黑洞路由) | frr.conf |
+
+其余内容(bond、`vlan-14` 上联、`vxlan-14`、网桥本身、loopback、BGP 邻居、
+EVPN、BFD)是固定的,不随租户变化。
+
+NB 里对应的数据(已在 the cluster 核对):
+
+- 路由器外部口 `Logical_Router_Port.networks` 带地址和前缀,例如
+  `100.64.2.205/15 2001:db8:ef28:2a00:2:1:0:1112/96`。
+- 路由器默认路由 `Logical_Router_Static_Route` 带 `neutron:is_ext_gw=true`,
+  下一跳就是地址池的网关地址(`100.64.0.1`、`203.0.113.1`、`…:2:1:0:1`)。
+- 路由器内部口的 `networks` 是租户子网。
+- `NAT` 表:`snat` 行的 `logical_ip` 在本集群全是 `0.0.0.0/0`(整台路由器的
+  IPv4 做 SNAT,IPv6 没有 `snat` 行);`dnat_and_snat` 行是浮动 IP。
+- SB 里看不出哪个内部网段做了 SNAT(`nat_addresses` 只有外部地址),所以
+  订阅 NB。**(用户 12-31 决定:订阅 NB)**
+
+## 3. 目标、非目标、反目标
+
+**目标**
+
+1. 新增/删除路由器外部网关、租户子网、地址池后,网关上的地址、路由、BGP
+   宣告自动跟上,不再改 netplan 和 frr.conf。
+2. 数据来源是 OVN NB 的订阅(事件触发)加定期全量核对。**(用户决定)**
+3. 内核里的地址和路由被外部动作清掉后(例如 networkd 重启)自动补回。
+4. 仓库里只留这件事用得到的代码。**(用户决定:去掉不要的东西)**
+
+**非目标(本次不做)**
+
+- 两台网关主备。agent 本身无状态、可以多实例运行,但同一个网关地址放在两台
+  机器上需要单独设计。
+- 网关上的转发过滤(默认拒绝)、SSH 加固、租户到节点网段的隔离。
+- VNI 14 之外的 EVPN、Type-5、每路由器 VRF。
+- 逐个宣告虚拟机地址、负载均衡 VIP。
+- 监控指标接入(先提供日志和状态文件,指标另行和 AiOps-Monitor 对接)。
+
+**反目标(出现即为失败)**
+
+- 删除或改动不是 agent 自己加的地址、路由、BGP 宣告。
+- NB 断连、重连重同步、数据暂时为空时,把现有配置撤掉。
+- 租户通过创建子网让网关把别人的网段或底层网段的流量引到自己的路由器。
+- agent 触碰上联口、loopback、BGP 邻居、EVPN 配置。
+
+## 4. 约束
+
+- 网关没有 OVS、不是 OVN chassis,没有容器运行时;Python 3.14.4,FRR 10.7.1,
+  内核 7.0。
+- 网关当前连不到 NB relay(`ovn-nb-relay`,192.0.2.10:6641,负载均衡只放行
+  三个来源地址)。放行网关是 GitOps 改动,需要单独批准。
+- 网关是全部租户流量的单点,任何改动都先只观察、再接管,每一步可退回。
+- 宿主机持久配置放 gitans。
+
+## 5. 方案比较
+
+**方案 A(采用):以 stretched L2 驱动的逻辑为骨架,改成订阅 NB 的单一驱动**
+
+原仓库四个驱动里,只有 `ovn_stretched_l2_bgp_driver` 不绑定本机 chassis:它
+遍历所有路由器网关口,给租户子网加"子网 via 路由器外部地址"的路由,前提是
+agent 所在机器和路由器在同一个二层,和出口网关形态一致。保留它的模型,改掉
+六处不合适的地方(见第 6 节),数据读取换成 NB。
+
+**方案 B(不采用):保留 NB 驱动,在网关上装 OVS 并注册成 chassis**
+
+NB 驱动三种接线方式都要本机 OVS 网桥、流表和 chassis 身份。给网关装 OVS、
+加入 OVN 会把租户流量的唯一出口变成 OVN 的一部分,改动面和风险都大,而且
+NB 驱动的逻辑是"宣告落在本机的端口",和网关要做的事不是一回事。
+
+**方案 C(不采用):不用 fork,另写一个定时读 NB 的小脚本**
+
+代码最少,但没有事件订阅,也不符合"fork 这个项目来改"的要求。
+
+**BGP 宣告的做法(方案 A 内的选择)**
+
+- 采用:agent 通过 `vtysh` 增删 `network` 语句,每 15 秒核对一次(沿用原项目
+  `frr_sync` 的节奏)。新地址池不用碰 frr.conf。
+- 不采用:FRR 里写 `redistribute connected` 加固定的前缀列表。agent 不用碰
+  FRR,但新地址池仍要手改前缀列表,达不到目标 1。
+
+## 6. 设计
+
+### 6.1 配置
+
+```ini
+[DEFAULT]
+mode = observe                 # observe 只算不写;enforce 才真正修改
+reconcile_interval = 60        # 全量核对周期(秒)
+frr_reconcile_interval = 15
+removal_hold_time = 30         # 应删除的对象持续缺席这么久才删
+bgp_as = 4200000001
+
+[ovn]
+ovn_nb_connection = ssl:192.0.2.10:6641
+ovn_nb_private_key / ovn_nb_certificate / ovn_nb_ca_cert = …
+
+[edge]
+# 外部网络(NB 里的 Logical_Switch 名)对应网关上的设备
+network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
+# 允许加路由的租户网段;空 = 不加任何租户路由
+tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
+# 允许管理的地址池范围;空 = 信任 NB(外部网络只有管理员能建)
+pool_prefixes =
+# 绝不触碰的范围(底层网、上联);与之重叠的地址/路由一律拒绝
+# (loopback 100.64.0.14/32 不用写:它不是 agent 加的,本来就不会被碰)
+protected_prefixes = 10.0.0.0/8, fc00::/7
+```
+
+### 6.2 订阅的表
+
+`Logical_Router`、`Logical_Router_Port`、`Logical_Router_Static_Route`、`NAT`、
+`Logical_Switch`、`Logical_Switch_Port`(只为找出哪些路由器口接在外部网络上)。
+不订阅负载均衡、DHCP、任何 chassis 相关的列。agent 的代码里不包含任何写 NB
+的调用。
+
+### 6.3 从 NB 推出"应有状态"
+
+一个纯函数 `compute_desired(NB 快照, 配置)`,不碰内核,结果是三个集合。
+
+**外部口**:外部网络(`network_device_mappings` 里的 Logical_Switch)上类型为
+`router` 的端口,其 `router-port` 指向的路由器口。只处理这些路由器。
+
+**① 地址池网关地址**:对每个外部口的每个 `networks` 项,取前缀 P;在同一台
+路由器带 `neutron:is_ext_gw=true` 的静态路由里找下一跳落在 P 内的地址 G;
+应有地址 = `G/len(P)`,加在对应设备上。找不到 G 的前缀不加地址。
+
+**② 租户子网路由**:对每台有外部口的路由器,取每个非外部口的 `networks` 项
+的网段 N,依次过滤:
+
+1. N 被该路由器任一 `snat` 行的 `logical_ip` 覆盖 → 跳过(沿用原 NB 驱动
+   `require_snat_disabled_for_tenant_networks` 的判断方式);
+2. N 不在 `tenant_prefixes` 内 → 跳过;
+3. N 与 `protected_prefixes` 或任一地址池前缀重叠 → 跳过并报错;
+4. N 与另一台路由器声明的网段相同或重叠 → 两边都不加,报错。
+
+通过的生成路由 `N via <该路由器同地址族的外部地址> dev <设备>`。
+
+**③ 浮动 IP**:对这些路由器的 `dnat_and_snat` 行,`external_ip` 落在某个 ①
+的前缀内 → 不需要任何动作(直连网段)。不在任何 ① 的前缀内(地址池还没有
+任何路由器外部口) → 生成一条直连主机路由 `external_ip dev <设备>`。
+
+**④ BGP 宣告**:① 的每个前缀 P、③ 的每条主机路由,各生成一条 `network`。
+如果 FRR 里已有不属于 agent 的 `network` 语句覆盖了它(相等或更大的汇总),
+就不再宣告。租户子网路由(②)不单独宣告,依靠 frr.conf 里现有的汇总。
+
+所有 ①③④ 还要通过 `pool_prefixes`(非空时)和 `protected_prefixes` 检查。
+
+用当前集群数据代入,结果正好等于现在手工配置的内容:三个网关地址、两条
+IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。没有 SNAT 的那台
+路由器(100.64.2.7)的内部网段 192.168.0.0/24 不在 `tenant_prefixes` 内,被
+跳过。
+
+### 6.4 核对与写入
+
+- 触发:NB 任一订阅表有变化 → 合并 1 秒内的事件 → 整体重算一次。另外每
+  `reconcile_interval` 无条件重算一次。不做逐事件的增量处理(状态很小,整体
+  重算更不容易出错)。
+- 比较对象:内核里设备上的地址、主表里出口为该设备的路由、FRR 运行配置里的
+  `network` 语句。
+- 顺序:先加后删;先地址、再路由、最后 BGP。
+- 归属:agent 加的每个对象记入状态文件
+  `/var/lib/ovn-evpn-edge/state.json`;路由另外用专用的路由协议号标记,方便
+  人工用 `ip route show proto` 查看。**只删除状态文件里有记录的对象。** 已经
+  存在、不是 agent 加的对象(例如 netplan 里现有的地址)视为满足,不记录、
+  也永不删除。
+- 删除保护:
+  - NB 未连接或首次同步未完成时,不做任何删除;
+  - 应删除的对象要连续缺席 `removal_hold_time` 才删;
+  - 一轮要删除的对象超过已有记录的一半(且多于 3 个)时,拒绝执行并报错,
+    持续 10 分钟仍如此才执行。
+- `mode = observe` 时只把"将要加/将要删"写进日志和状态文件,不改任何东西。
+
+### 6.5 运行方式
+
+- 网关上用 Python 虚拟环境安装,systemd 单元以 root 运行,能力只留
+  `CAP_NET_ADMIN`,并加入 `frrvty` 组以调用 `vtysh`。
+- 配置文件、systemd 单元、证书位置登记在 gitans 的网关主机目录下。
+- 状态:`ovn-evpn-edge status` 打印应有状态、实际状态、差异、上次核对时间;
+  同样内容写入状态文件。日志进 journald。
+
+### 6.6 代码结构
+
+包改名为 `ovn_evpn_edge`,入口 `ovn-evpn-edge`。
+
+| 文件 | 内容 | 来源 |
+|---|---|---|
+| `cmd/agent.py`、`agent.py` | 启动、两个周期任务 | 原文件精简 |
+| `config.py` | 第 6.1 节的选项 | 原文件精简 |
+| `nb.py` | NB 的 IDL 连接和 TLS | 原 `utils/ovn.py` 的 NB 部分 |
+| `watcher.py` | 订阅表任一变化即触发重算 | 原 `base_watcher.py` 的事件基类 |
+| `model.py` | `compute_desired` 纯函数 | 新写;模型取自 stretched L2 驱动,SNAT 判断取自 NB 驱动 |
+| `kernel.py` | 地址/路由的查、加、删 | 原 `utils/linux_net.py` + `privileged/linux_net.py` 精简 |
+| `frr.py` | 调 `vtysh`、读运行配置、增删 `network` | 原 `utils/frr.py` + `privileged/vtysh.py` 精简 |
+| `state.py`、`reconciler.py` | 归属记录、比较与写入、删除保护 | 新写 |
+
+**删除**:`ovn_bgp_driver`、`nb_ovn_bgp_driver`、`ovn_evpn_driver`、
+`ovn_stretched_l2_bgp_driver` 及三个 watcher;`wire.py`、`evpn.py`、`ovs.py`、
+`privileged/ovs_vsctl.py`;负载均衡/端口/路由器工具函数;`[local_ovn_cluster]`
+配置;devstack 插件、playbooks、roles、tempest 多节点 CI、原设计文档和
+release notes;对应单测。
+
+**依赖**:去掉 stevedore(只剩一个驱动)、neutron-lib、Jinja2、oslo.privsep
+(整个进程以受限 root 运行,不再需要特权分离)。保留 ovs、ovsdbapp、
+pyroute2、oslo.config、oslo.log、tenacity。
+
+### 6.7 测试
+
+- `model.py`:用从 the cluster NB 导出的真实形态数据做固定样例(7 台路由器、
+  有/无 SNAT、双栈、地址池无路由器口的浮动 IP、重叠网段、落入保护范围)。
+- `reconciler.py`:假的内核和 FRR 后端,覆盖先加后删、只删自己的、三种删除
+  保护、observe 模式零写入。
+- `kernel.py`、`frr.py`:在网络命名空间里做功能测试(需要 root),沿用原仓库
+  功能测试的做法。
+- 每个新测试先在没有对应实现的代码上看它失败。
+
+## 7. 上线步骤(每一步单独批准)
+
+1. 测试床验证。
+2. 给网关放行 NB relay(GitOps 改 `ovn-nb-relay` 的来源范围和网络策略)。
+3. 网关上以 `observe` 运行。**验收标准:算出的应有状态与现在手工配置一致,
+   差异只允许是下面两项已知遗留。**
+4. 改为 `enforce`。此时现有对象都已存在,agent 不会写入任何东西。
+5. 从 netplan 和 frr.conf 里去掉第 2 节那三类内容,让 agent 接管。这一步会
+   动网关的网络配置,要选时间窗口并准备回退(恢复原文件)。
+
+已知遗留(agent 不会碰,需要人工决定):
+
+- netplan 里的 `…:2:2:0:0/112 via …:2:1:0:1164`:对应的路由器已不存在,下一跳
+  不可达。
+- `br-ext` 上的 `2001:db8:ef28:2a00:3:1::1/96`:NB 里没有对应的地址池。
+
+## 8. 留给实现者的事项和风险
+
+- **Python 3.14 兼容性**:`oslo.service` 的周期任务默认依赖 eventlet,在
+  Python 3.14 上未必可用。实现的第一步先在 3.14 的虚拟环境里验证;不行就把
+  `agent.py` 的两个周期任务改成标准库线程,去掉 oslo.service。
+- **不在直连网段内的浮动 IP**(6.3 ③):依赖 OVN 路由器对来自其它网段的 ARP
+  请求也应答。需要在测试床实测;不成立的话,这种情况改为只报警、由人工先给
+  地址池建一个路由器外部口或写入配置。
+- **/32 宣告**(6.3 ④ 的主机路由):上游是否接受 /32 取决于交换机策略,实测
+  后决定默认开还是关。
+- **NB relay 只读**:relay 会转发写请求。agent 代码不含写调用;能否在 relay
+  上给网关单独开只读监听,部署时再查。
+- 状态文件损坏或丢失时的行为:视为"没有任何对象属于 agent",只加不删。
+- 归属标记是否改用内核的地址协议字段(`IFA_PROTO`),取决于 pyroute2 是否
+  支持;状态文件是保底做法。
