@@ -30,7 +30,6 @@ NB 里对应的数据(已在 the cluster 核对):
 - 路由器默认路由 `Logical_Router_Static_Route` 带 `neutron:is_ext_gw=true`,
   下一跳就是地址池的网关地址(`100.64.0.1`、`203.0.113.1`、`…:2:1:0:1`)。
 - 路由器内部口的 `networks` 是租户子网。
-- `NAT` 表:`dnat_and_snat` 行是浮动 IP;`snat` 行只有 IPv4。
 - OpenStack 的 IPv6 不做 SNAT,租户 IPv6 子网一律靠路由进出。IPv4 有两种
   出口:路由器只要有外部网关就有一个公网地址(SNAT 用),另外是浮动 IP。
   两者都在地址池的直连网段内,不需要路由。
@@ -122,6 +121,8 @@ network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
 tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
 # 允许管理的地址池范围;空 = 信任 NB(外部网络只有管理员能建)
 pool_prefixes =
+# 一台路由器都没有、只发浮动 IP 的地址池,NB 里看不到,在这里写网关地址
+static_pools =
 # 绝不触碰的范围(底层网、上联);与之重叠的地址/路由一律拒绝
 # (loopback 100.64.0.14/32 不用写:它不是 agent 加的,本来就不会被碰)
 protected_prefixes = 10.0.0.0/8, fc00::/7
@@ -129,7 +130,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 
 ### 6.2 订阅的表
 
-`Logical_Router`、`Logical_Router_Port`、`Logical_Router_Static_Route`、`NAT`、
+`Logical_Router`、`Logical_Router_Port`、`Logical_Router_Static_Route`、
 `Logical_Switch`、`Logical_Switch_Port`(只为找出哪些路由器口接在外部网络上)。
 不订阅负载均衡、DHCP、任何 chassis 相关的列。agent 的代码里不包含任何写 NB
 的调用。
@@ -155,15 +156,17 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 
 通过的生成路由 `N via <该路由器同地址族的外部地址> dev <设备>`。
 
-**③ 浮动 IP(处理方式待定,见第 9 节)**:对这些路由器的 `dnat_and_snat` 行,`external_ip` 落在某个 ①
-的前缀内 → 不需要任何动作(直连网段)。不在任何 ① 的前缀内(地址池还没有
-任何路由器外部口) → 生成一条直连主机路由 `external_ip dev <设备>`。
+**③ 浮动 IP 和路由器公网地址**:不需要任何动作。它们都在 ① 的直连网段里,
+按 ARP 直接送达;agent 不订阅 `NAT` 表。没有启用 SNAT 的路由器,IPv4 租户
+网段在网关上没有路由,流量自然进不去,不需要专门处理。
+只有一种情况 NB 里看不到:地址池里一台路由器都没有、只发浮动 IP。这种池在
+`static_pools` 里写一行网关地址(如 `203.0.113.1/24`),按 ① 同样处理。
 
-**④ BGP 宣告**:① 的每个前缀 P、③ 的每条主机路由,各生成一条 `network`。
+**④ BGP 宣告**:① 的每个前缀 P 生成一条 `network`。
 如果 FRR 里已有不属于 agent 的 `network` 语句覆盖了它(相等或更大的汇总),
 就不再宣告。租户子网路由(②)不单独宣告,依靠 frr.conf 里现有的汇总。
 
-所有 ①③④ 还要通过 `pool_prefixes`(非空时)和 `protected_prefixes` 检查。
+所有 ①④ 还要通过 `pool_prefixes`(非空时)和 `protected_prefixes` 检查。
 
 用当前集群数据代入,结果正好等于现在手工配置的内容:三个网关地址、两条
 IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
@@ -224,7 +227,7 @@ pyroute2、oslo.config、oslo.log、tenacity。
 ### 6.7 测试
 
 - `model.py`:用从 the cluster NB 导出的真实形态数据做固定样例(7 台路由器、
-  双栈、IPv4 租户子网不加路由、地址池无路由器口的浮动 IP、重叠网段、落入保护范围)。
+  双栈、IPv4 租户子网不加路由、`static_pools`、重叠网段、落入保护范围)。
 - `reconciler.py`:假的内核和 FRR 后端,覆盖先加后删、只删自己的、三种删除
   保护、observe 模式零写入。
 - `kernel.py`、`frr.py`:在网络命名空间里做功能测试(需要 root),沿用原仓库
@@ -252,24 +255,15 @@ pyroute2、oslo.config、oslo.log、tenacity。
 - **Python 3.14 兼容性**:`oslo.service` 的周期任务默认依赖 eventlet,在
   Python 3.14 上未必可用。实现的第一步先在 3.14 的虚拟环境里验证;不行就把
   `agent.py` 的两个周期任务改成标准库线程,去掉 oslo.service。
-- **不在直连网段内的浮动 IP**(6.3 ③):依赖 OVN 路由器对来自其它网段的 ARP
-  请求也应答。需要在测试床实测;不成立的话,这种情况改为只报警、由人工先给
-  地址池建一个路由器外部口或写入配置。
-- **/32 宣告**(6.3 ④ 的主机路由):上游是否接受 /32 取决于交换机策略,实测
-  后决定默认开还是关。
 - **NB relay 只读**:relay 会转发写请求。agent 代码不含写调用;能否在 relay
   上给网关单独开只读监听,部署时再查。
 - 状态文件损坏或丢失时的行为:视为"没有任何对象属于 agent",只加不删。
 - 归属标记是否改用内核的地址协议字段(`IFA_PROTO`),取决于 pyroute2 是否
   支持;状态文件是保底做法。
 
-## 9. 待用户决定
+## 9. 已按建议处理、可推翻的两点
 
-1. **没有任何路由器外部口的浮动 IP 池**(NB 里看不到它的前缀和网关地址;
-   现有实例:203.0.113.0/24 只靠 Magnum 一台路由器的外部口才被识别)。
-   - 建议:这类池在配置里写一行(如 `static_pools = 203.0.113.1/24`),6.3 ③
-     的主机路由和 /32 宣告整段删除,`NAT` 表也不用订阅。
-   - 备选:保留 6.3 ③ 的自动主机路由(未实测,依赖 OVN 对跨网段 ARP 应答)。
-2. **ECMP 多网关**:这一版按单网关做;是否预留"从 NB 写静态邻居"(任播
-   VTEP 方案需要),以及是否先在测试床验证任播 VTEP。
-
+1. 纯浮动 IP 池用 `static_pools` 一行配置(6.3 ③),不做逐个主机路由和 /32
+   宣告。
+2. 这一版按单网关做,不为 ECMP 预留任何代码。多网关(任播 VTEP + 从 NB 写
+   静态邻居)另立设计,先在测试床验证。agent 无状态,到时每台各跑一份即可。
