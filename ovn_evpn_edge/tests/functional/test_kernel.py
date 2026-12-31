@@ -140,6 +140,43 @@ class KernelTestCase(unittest.TestCase):
         self.assertEqual({ROUTE, model.Route(DST, OTHER_VIA, DEVICE)},
                          self.kernel.routes(DEVICE))
 
+    def test_add_and_replace_tell_whether_they_changed_anything(self):
+        for address in (V4, V6):
+            self.assertIs(True, self.kernel.add_address(address))
+            self.assertIs(False, self.kernel.add_address(address))
+        self.assertIs(True, self.kernel.add_route(ROUTE))
+        self.assertIs(False, self.kernel.add_route(ROUTE))
+        self.assertIs(False, self.kernel.replace_route(ROUTE))
+        other = model.Route(DST, OTHER_VIA, DEVICE)
+        self.assertIs(True, self.kernel.replace_route(other))
+        self.assertIs(False, self.kernel.replace_route(other))
+        self.kernel.del_route(other)
+        self.assertIs(True, self.kernel.replace_route(ROUTE))
+        self.kernel.del_route(ROUTE)
+
+        # Added by somebody else.
+        self._ip('route', 'add', DST, 'via', VIA, 'dev', DEVICE)
+        before = self._show(DST)
+        self.assertIs(False, self.kernel.add_route(ROUTE))
+        self.assertIs(False, self.kernel.replace_route(ROUTE))
+        self.assertEqual(before, self._show(DST))
+
+    def test_add_route_that_appears_meanwhile_changes_nothing(self):
+        self.kernel.add_address(V6)
+        real = kernel._refuse_other_routes
+        looks = []
+
+        def look(*args):
+            result = real(*args)
+            if not looks:
+                self._ip('route', 'add', DST, 'via', VIA, 'dev', DEVICE,
+                         'metric', '1024')
+            looks.append(result)
+            return result
+        with mock.patch.object(kernel, '_refuse_other_routes', look):
+            self.assertIs(False, self.kernel.add_route(ROUTE))
+        self.assertEqual([False, True], looks)
+
     def _show(self, dst):
         return self._ip('-d', '-6' if ':' in dst else '-4', 'route', 'show',
                         dst)
@@ -231,7 +268,8 @@ class KernelTestCase(unittest.TestCase):
                     ('addr', self.kernel.del_address, V4),
                     ('get_routes', self.kernel.add_route, ROUTE),
                     ('get_routes', self.kernel.replace_route, ROUTE),
-                    ('route', self.kernel.replace_route, ROUTE),
+                    ('route', self.kernel.replace_route,
+                     model.Route(DST, OTHER_VIA, DEVICE)),
                     ('route', self.kernel.del_route, ROUTE)):
                 with self.subTest(method=method.__name__, failing=name,
                                   error=type(error).__name__):

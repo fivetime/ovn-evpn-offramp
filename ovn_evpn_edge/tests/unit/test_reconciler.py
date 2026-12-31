@@ -200,6 +200,30 @@ class TestReconciler(unittest.TestCase):
             (D.addresses | D.routes | D.networks) - {A4, R1, N4},
             self._owned())
 
+    def test_object_appearing_between_listing_and_add_is_not_owned(self):
+        for obj in (A4, R1):
+            with self.subTest(obj=obj):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self.k.appearing = {obj}
+                report = self._run(at=0)
+                self.assertEqual([], report.errors + report.conflicts)
+                self.assertNotIn(repr(obj), report.added)
+                self.assertEqual(7, len(self._owned()))
+                self.assertNotIn(obj, self._owned())
+                self._clear_writes()
+                report = self._run_until_persistent(without(D, obj))
+                self.assertEqual([], self._writes() + report.held)
+
+    def test_next_hop_changed_by_somebody_else_is_not_owned(self):
+        self._converge()
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        self.k.appearing = {new}
+        report = self._run(dataclasses.replace(D, routes=frozenset({new, R2})))
+        self.assertEqual([('replace_route', new)], self._writes())
+        self.assertEqual([], report.added + report.conflicts + report.held)
+        # Ours was replaced: it must not be restored later either.
+        self.assertEqual({R2}, self.st.routes)
+
     def test_route_exists_is_conflict_and_not_owned(self):
         # On a device the agent does not look at.
         foreign = dataclasses.replace(R1, device='eth9')

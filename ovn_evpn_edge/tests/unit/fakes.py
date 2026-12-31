@@ -26,7 +26,8 @@ class FakeKernel:
 
     ``owned_proto`` holds the routes that carry the protocol number of the
     agent. ``fail_devices`` do not exist; the methods named in
-    ``fail_writes`` raise a plain KernelError.
+    ``fail_writes`` raise a plain KernelError. The objects in ``appearing``
+    are added by somebody else just before the agent adds them.
     """
 
     def __init__(self, addresses=(), routes=()):
@@ -35,6 +36,7 @@ class FakeKernel:
         self.owned_proto = set()
         self.fail_devices = set()
         self.fail_writes = set()
+        self.appearing = set()
         self.writes = []
 
     def wipe(self):
@@ -66,6 +68,10 @@ class FakeKernel:
 
     def add_address(self, address):
         self._write('add_address', address)
+        if address in self.appearing:
+            self.all_addresses.add(address)
+        if address in self.all_addresses:
+            return False
         # An IPv6 address exists once on a device, whatever its prefix length.
         new = ipaddress.ip_interface(address.cidr)
         for other in self.addresses(address.device) - {address}:
@@ -74,25 +80,38 @@ class FakeKernel:
                 raise kernel.KernelError('%s: there is: %s' % (
                     address.device, other.cidr))
         self.all_addresses.add(address)
+        return True
 
     def del_address(self, address):
         self._write('del_address', address)
         self.all_addresses.discard(address)
 
+    def _let_appear(self, route):
+        if route in self.appearing:
+            existing = self._routes_to(route.dst)
+            self.all_routes -= existing
+            self.owned_proto -= existing
+            self.all_routes.add(route)
+
     def add_route(self, route):
         self._write('add_route', route)
+        self._let_appear(route)
         existing = self._routes_to(route.dst)
         if existing == {route}:
-            return
+            return False
         if existing:
             raise kernel.RouteExists('%s: there is: %s' % (
                 route.device, sorted(existing, key=repr)))
         self.all_routes.add(route)
         self.owned_proto.add(route)
+        return True
 
     def replace_route(self, route):
         self._write('replace_route', route)
+        self._let_appear(route)
         existing = self._routes_to(route.dst)
+        if existing == {route}:
+            return False
         if len(existing) != 1 or not existing <= self.owned_proto:
             raise kernel.RouteExists('%s: there is: %s' % (
                 route.device, sorted(existing, key=repr)))
@@ -100,6 +119,7 @@ class FakeKernel:
         self.owned_proto -= existing
         self.all_routes.add(route)
         self.owned_proto.add(route)
+        return True
 
     def del_route(self, route):
         self._write('del_route', route)

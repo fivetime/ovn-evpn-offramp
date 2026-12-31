@@ -368,18 +368,26 @@ class Reconciler:
                 actual.discard('routes', other)
 
     def _add(self, add, kind, obj, actual, report):
-        """Add an object that is not there and record it as ours."""
+        """Add an object that was not there when we looked.
+
+        It becomes ours only if this has created it: somebody else may have
+        added the same one in the meantime.
+
+        :returns: whether the object is there now.
+        """
         try:
-            add(obj)
+            # FRR does not tell whether the network was there.
+            created = add(obj) or kind == 'networks'
         except kernel_module.RouteExists as e:
             report.conflicts.append('%s: %s' % (_text(obj), e))
             return False
         except _BACKEND_ERRORS as e:
             report.errors.append('%s: %s' % (_text(obj), e))
             return False
-        self._owned(kind).add(obj)
         actual.add(kind, obj)
-        report.added.append(_text(obj))
+        if created:
+            self._owned(kind).add(obj)
+            report.added.append(_text(obj))
         return True
 
     # Deleting

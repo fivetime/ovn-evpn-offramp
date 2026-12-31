@@ -260,6 +260,7 @@ class Kernel:
     def add_address(self, address):
         """Add the address. Nothing is done if it is there already.
 
+        :returns: True if this call added it, False if it was there.
         :raises KernelError: also if the address is on the device with another
                              prefix length.
         """
@@ -278,6 +279,8 @@ class Kernel:
                     raise KernelError('%s: cannot %s, there is: %s' % (
                         address.device, action,
                         ', '.join(i.compressed for i in found) or e)) from e
+                return False
+            return True
 
     def del_address(self, address):
         """Delete the address. Nothing is done if it is not there.
@@ -306,6 +309,7 @@ class Kernel:
 
         Nothing is done if exactly this route is installed already, and alone.
 
+        :returns: True if this call added it, False if it was there.
         :raises RouteExists: something else is installed for the destination.
         """
         action = 'add route %s via %s' % (route.dst, route.via)
@@ -313,7 +317,7 @@ class Kernel:
             args = _route_args(route, index)
             look = (ipr, args, index, route.device, action)
             if _refuse_other_routes(*look):
-                return
+                return False
             try:
                 ipr.route('add', proto=ROUTE_PROTO, **args)
             except NetlinkError as e:
@@ -323,13 +327,17 @@ class Kernel:
                 if not _refuse_other_routes(*look):
                     raise RouteExists('%s: cannot %s: %s' % (
                         route.device, action, e)) from e
+                return False
+            return True
 
     def replace_route(self, route):
         """Add the route, or change the next hop of the one the agent owns.
 
         The route installed for the destination is only replaced if it is the
         only one, has one next hop on the device and has our protocol number.
+        Nothing is done if it is exactly this route already, whoever added it.
 
+        :returns: True if this call added or changed it, False if it was there.
         :raises RouteExists: any other route to the destination is installed.
         """
         action = 'replace route %s via %s' % (route.dst, route.via)
@@ -340,6 +348,9 @@ class Kernel:
                 # Exclusive, should somebody add one since we looked.
                 ipr.route('add', proto=ROUTE_PROTO, **args)
             elif (len(existing) == 1 and
+                  _is_route(existing[0], index, route.via)):
+                return False
+            elif (len(existing) == 1 and
                   existing[0]['proto'] == ROUTE_PROTO and
                   _is_single_path(existing[0], index)):
                 # Another metric would add a route instead of replacing it.
@@ -347,6 +358,7 @@ class Kernel:
                           priority=_metric(existing[0]), **args)
             else:
                 raise _route_exists(ipr, route.device, action, existing)
+            return True
 
     def del_route(self, route):
         """Delete the route the agent added.
