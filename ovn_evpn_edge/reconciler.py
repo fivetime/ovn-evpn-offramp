@@ -16,8 +16,9 @@ the agent is ever deleted, and only if all of these agree:
 
 * the OVN NB database is synchronised;
 * the object has been unwanted for the hold time;
-* it is not one of suspiciously many deletes at once, unless that has been so
-  for BULK_PERSIST seconds;
+* the deletes at once are not suspicious, which they are if they are many, the
+  last ones of their kind, or include an address, whose loss would cut off a
+  whole pool; unless that has been so for BULK_PERSIST seconds;
 * what replaces it, if anything does, is installed.
 
 A route the agent has added also stays, unchanged, while several routers claim
@@ -28,6 +29,7 @@ a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
 they start over.
 """
 
+import collections
 import dataclasses
 import ipaddress
 import logging
@@ -39,7 +41,8 @@ from ovn_evpn_edge import kernel as kernel_module
 LOG = logging.getLogger(__name__)
 
 # More deletes at once than this, and than half of what the agent owns, are
-# refused until they have been due for BULK_PERSIST seconds.
+# refused until they have been due for BULK_PERSIST seconds; see _is_bulk() for
+# what else is.
 BULK_MIN = 3
 BULK_PERSIST = 600
 # Seconds between two runs that evaluate the delete guards, after which
@@ -399,11 +402,12 @@ class Reconciler:
         """
         due = self._due(unwanted, hold_time, report)
         # Objects on unconfigured devices cannot be deleted: leave them out.
-        total = sum(self._configured(obj, devices)
-                    for kind in _KINDS for obj in self._owned(kind))
+        owned = collections.Counter(
+            kind for kind in _KINDS for obj in self._owned(kind)
+            if self._configured(obj, devices))
         # What is already gone counts as well: that so much is unwanted is
         # what makes the desired state suspicious.
-        if self._refuse_bulk(due, total, report):
+        if self._refuse_bulk(due, owned, report):
             return False
 
         delete = {'addresses': self.kernel.del_address,
@@ -487,9 +491,20 @@ class Reconciler:
                 due.append((kind, obj))
         return due
 
-    def _refuse_bulk(self, due, total, report):
-        """Whether these are too many deletes to be believed yet."""
-        if len(due) <= max(BULK_MIN, total / 2):
+    @staticmethod
+    def _is_bulk(due, owned):
+        """Whether these deletes look like the result of bad data.
+
+        :param owned: how many objects we own of each kind.
+        """
+        kinds = collections.Counter(kind for kind, _ in due)
+        return (len(due) > max(BULK_MIN, owned.total() / 2) or
+                kinds['addresses'] > 0 or
+                any(count == owned[kind] for kind, count in kinds.items()))
+
+    def _refuse_bulk(self, due, owned, report):
+        """Whether these deletes are not to be believed yet."""
+        if not self._is_bulk(due, owned):
             self.state.bulk_since = None
             return False
         since = self.state.bulk_since
@@ -498,9 +513,9 @@ class Reconciler:
         if report.time - since >= BULK_PERSIST:
             return False
         report.refused.extend(
-            '%s: not deleted, %d of %d objects at once are too many; done '
-            'if still so after %d s' % (_text(obj), len(due), total,
-                                        BULK_PERSIST)
+            '%s: not deleted yet, as an address, all objects of a kind or too '
+            'many objects would go (%d of %d); done if still so after %d s'
+            % (_text(obj), len(due), owned.total(), BULK_PERSIST)
             for _, obj in due)
         return True
 

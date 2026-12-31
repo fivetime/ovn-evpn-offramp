@@ -108,6 +108,11 @@ class TestReconciler(unittest.TestCase):
             report = self._run(desired, at=t, **kwargs)
         return report
 
+    def _run_until_persistent(self, desired, **kwargs):
+        """Run up to when even a bulk delete is done; return the last."""
+        self._run_through(desired, 0, 630, **kwargs)
+        return self._run(desired, at=60 + reconciler.BULK_PERSIST, **kwargs)
+
     def _restart(self):
         self._use(self.k, self.f, state.State.load(self.path))
 
@@ -332,21 +337,73 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(set(), self.k.all_addresses | self.k.all_routes |
                          self.f.all_networks)
 
+    def _own_more_routes(self):
+        """Let the agent own five routes and have no other kind complete."""
+        more = {model.Route('2001:db8:%d::/64' % i, OTHER_VIA, DEVICE)
+                for i in range(3)}
+        desired = dataclasses.replace(D, routes=D.routes | more)
+        self._use(fakes.FakeKernel(D.addresses), fakes.FakeFrr())
+        self._run(desired)
+        self.assertEqual(8, len(self._owned()))
+        self._clear_writes()
+        return desired
+
     def test_small_bulk_allowed(self):
-        self._converge()
-        desired = without(D, R1, R2, N6)
+        desired = without(self._own_more_routes(), R1, R2, N6)
         self._run(desired, at=0)
         report = self._run(desired, at=31)
         self.assertEqual(3, len(report.deleted))
         self.assertEqual([], report.refused)
 
-    def test_deleting_the_last_few_is_no_bulk(self):
-        # All that is owned, but not more than BULK_MIN.
-        self.st.routes = {R1, R2}
-        self.k.all_routes = {R1, R2}
-        self.k.owned_proto = {R1, R2}
-        self._run(NOTHING, at=0)
-        self.assertEqual(2, len(self._run(NOTHING, at=31).deleted))
+    def _assert_refused_until_persistent(self, desired, *objects):
+        """Check that these deletes are only done after BULK_PERSIST."""
+        texts = sorted(o if isinstance(o, str) else repr(o) for o in objects)
+        self._run(desired, at=0)
+        for start, end in ((31, 600), (601, 630)):
+            report = self._run_through(desired, start, end)
+            self.assertEqual(len(texts), len(report.refused))
+            for text in texts:
+                self._assert_mentions(text, report.refused)
+            self.assertEqual([], [n for n in self._names() if 'del' in n])
+        self.assertEqual(texts, self._run(desired, at=631).deleted)
+
+    def test_the_last_few_objects_are_bulk(self):
+        # A synchronised snapshot without any router.
+        self._use(fakes.FakeKernel({A6}), fakes.FakeFrr({N4, N4B, N6}))
+        self._run(without(D, R2))
+        self.assertEqual(3, len(self._owned()))
+        self._clear_writes()
+        self._assert_refused_until_persistent(
+            NOTHING, R1, *(D.addresses - {A6}))
+
+    def test_all_addresses_are_bulk(self):
+        # The routes and networks are there, only the gateways are not.
+        self._use(fakes.FakeKernel(), fakes.FakeFrr({N4, N4B, N6}))
+        self._run()
+        self.assertEqual(5, len(self._owned()))
+        self._clear_writes()
+        self._assert_refused_until_persistent(
+            without(D, *D.addresses), *D.addresses)
+
+    def test_one_address_is_bulk(self):
+        self._converge()
+        self._assert_refused_until_persistent(without(D, A4), A4)
+
+    def test_all_of_a_kind_is_bulk(self):
+        for objects in (D.routes, D.networks):
+            with self.subTest(objects=objects):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._run(at=0)
+                self._clear_writes()
+                self._assert_refused_until_persistent(
+                    without(D, *objects), *objects)
+
+    def test_one_of_several_routes_is_no_bulk(self):
+        self._converge()
+        self._run(without(D, R1), at=0)
+        report = self._run(without(D, R1), at=31)
+        self.assertEqual([repr(R1)], report.deleted)
+        self.assertIsNone(self.st.bulk_since)
 
     def test_bulk_counter_resets_when_condition_clears(self):
         self._converge()
@@ -382,9 +439,7 @@ class TestReconciler(unittest.TestCase):
     def test_delete_order_is_networks_routes_addresses(self):
         self._converge()
         writes = self.k.writes = self.f.writes = []
-        desired = without(D, A4, R1, N4)
-        self._run(desired, at=0)
-        self._run(desired, at=31)
+        self._run_until_persistent(without(D, A4, R1, N4))
         self.assertEqual([('del_network', N4), ('del_route', R1),
                           ('del_address', A4)], writes)
 
@@ -426,14 +481,13 @@ class TestReconciler(unittest.TestCase):
     def test_refused_address_delete_keeps_ownership(self):
         self._converge()
         self.k.fail_writes = {'del_address'}
-        self._run(without(D, A4), at=0)
-        report = self._run(without(D, A4), at=31)
+        report = self._run_until_persistent(without(D, A4))
         self.assertEqual([], report.deleted)
         self.assertEqual(1, len(report.errors))
         self.assertIn(repr(A4), report.errors[0])
         self.assertIn(A4, self.st.addresses)
         self.k.fail_writes = set()
-        self.assertEqual([repr(A4)], self._run(without(D, A4), at=60).deleted)
+        self.assertEqual([repr(A4)], self._run(without(D, A4), at=690).deleted)
 
     def test_unwanted_object_already_gone_is_forgotten_after_hold(self):
         self._converge()
@@ -447,9 +501,10 @@ class TestReconciler(unittest.TestCase):
     def test_object_on_unconfigured_device_left_alone(self):
         self._converge()
         for t in (0, 31):
-            report = self._run(NOTHING, at=t, devices={'br-other'})
+            report = self._run(without(D, *D.addresses, *D.routes, N4), at=t,
+                               devices={'br-other'})
         # They do not count as deletes for the bulk guard either.
-        self.assertEqual(['del_network'] * 3, self._names())
+        self.assertEqual(['del_network'], self._names())
         self.assertEqual({}, self.st.missing_since)
         self.assertEqual(D.addresses, self.st.addresses)
         self.assertEqual(D.routes, self.st.routes)
@@ -841,12 +896,11 @@ class TestReconciler(unittest.TestCase):
         new = model.Address(DEVICE, '100.64.0.1/16')
         desired = dataclasses.replace(
             D, addresses=D.addresses - {A4} | {new})
-        for t in (0, 31):
-            report = self._run(desired, at=t)
-            self.assertEqual(D.addresses, self.k.all_addresses)
-            self._assert_mentions(repr(A4), report.held)
+        report = self._run_until_persistent(desired)
+        self.assertEqual(D.addresses, self.k.all_addresses)
+        self._assert_mentions(repr(new), report.held)
         self.k.fail_writes = set()
-        self._run(desired, at=62)
+        self._run(desired, at=690)
         self.assertEqual(desired.addresses, self.k.all_addresses)
 
     def test_route_moves_to_other_device_in_one_run(self):
@@ -867,9 +921,10 @@ class TestReconciler(unittest.TestCase):
         new = model.Address(DEVICE, nb_fixture.V6GW + '/64')
         desired = dataclasses.replace(
             D, addresses=D.addresses - {A6} | {new})
-        self.assertEqual(1, len(self._run(desired, at=0).errors))
+        report = self._run_through(desired, 0, 630)
+        self.assertEqual(1, len(report.errors))
         self._clear_writes()
-        report = self._run(desired, at=31)
+        report = self._run(desired, at=660)
         self.assertEqual([('add_address', new), ('del_address', A6),
                           ('add_address', new)], self._writes())
         self.assertEqual([], report.errors)
