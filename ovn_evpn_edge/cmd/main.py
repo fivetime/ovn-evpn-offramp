@@ -12,6 +12,7 @@
 """The ovn-evpn-edge command."""
 
 import datetime
+import fcntl
 import os
 import signal
 import sys
@@ -44,6 +45,32 @@ def check_config(conf):
     if not conf.ovn.ovn_nb_connection:
         raise ValueError('[ovn] ovn_nb_connection is not set')
     agent.Options.load(conf)
+
+
+def take_lock(state_file):
+    """Make sure that no other agent uses the state file.
+
+    Two agents would undo what the other does and overwrite its records.
+
+    :returns: an open file. The lock is held until it is closed.
+    :raises ValueError: with a message for the user.
+    """
+    path = state_file + '.lock'
+    try:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        lock = open(path, 'w', opener=lambda name, flags: os.open(
+            name, flags, 0o600))
+    except OSError as e:
+        raise ValueError('cannot open the lock file: %s' % e) from e
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lock.close()
+        if isinstance(e, BlockingIOError):
+            raise ValueError('another ovn-evpn-edge is running (lock %s)'
+                             % path) from e
+        raise ValueError('cannot lock %s: %s' % (path, e)) from e
+    return lock
 
 
 def install_signal_handlers(a):
@@ -150,12 +177,14 @@ def main(argv=None):
                       lambda signum, frame: early_reloads.append(signum))
         logging.setup(conf, 'ovn-evpn-edge')
         check_config(conf)
+        lock = take_lock(conf.state_file)
     except (cfg.Error, ValueError) as e:
         return _fail(' '.join(str(e).split()), 2)
 
-    a = agent.Agent(conf)
-    install_signal_handlers(a)
-    if early_reloads:
-        a.request_reload()
-    a.run()
+    with lock:
+        a = agent.Agent(conf)
+        install_signal_handlers(a)
+        if early_reloads:
+            a.request_reload()
+        a.run()
     return 0

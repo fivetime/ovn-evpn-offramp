@@ -132,6 +132,60 @@ class TestRun(MainTestCase):
         self.assertEqual(64500, a.reconciler.frr.bgp_as)
 
 
+class TestLock(MainTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.lock_file = self.state_file + '.lock'
+
+    def test_second_instance_is_refused(self):
+        self._configure()
+        with main.take_lock(self.state_file):
+            self.assertRaises(ValueError, main.take_lock, self.state_file)
+            with mock.patch.object(main.agent, 'Agent') as cls:
+                result, out, err = self._main()
+            cls.assert_not_called()
+        self.assertEqual((2, ''), (result, out))
+        self.assertEqual(1, len(err.splitlines()), err)
+        self.assertIn('another ovn-evpn-edge is running (lock %s)'
+                      % self.lock_file, err)
+
+    def test_lock_is_held_while_the_agent_runs(self):
+        self._configure()
+        a = mock.Mock()
+        a.run.side_effect = lambda: self.assertRaises(
+            ValueError, main.take_lock, self.state_file)
+        with mock.patch.object(main.agent, 'Agent', return_value=a):
+            self.assertEqual((0, '', ''), self._main())
+        a.run.assert_called_once_with()
+        self.assertEqual(0o600, os.stat(self.lock_file).st_mode & 0o777)
+        # A file left behind is no lock.
+        main.take_lock(self.state_file).close()
+
+    def test_lock_creates_the_directory_of_the_state_file(self):
+        path = os.path.join(self.dir, 'new', 'state.json')
+        main.take_lock(path).close()
+        self.assertEqual(['state.json.lock'],
+                         os.listdir(os.path.dirname(path)))
+
+    def test_lock_file_that_cannot_be_opened_returns_2(self):
+        self._configure()
+        os.mkdir(self.lock_file)
+        with mock.patch.object(main.agent, 'Agent') as cls:
+            result, out, err = self._main()
+        cls.assert_not_called()
+        self.assertEqual((2, ''), (result, out))
+        self.assertEqual(1, len(err.splitlines()), err)
+        self.assertIn(self.lock_file, err)
+
+    def test_status_works_while_the_lock_is_held(self):
+        self._converged()
+        with main.take_lock(self.state_file):
+            result, out, err = self._main('status')
+        self.assertEqual((0, ''), (result, err))
+        self.assertIn('owned: 8', out)
+
+
 class TestStatus(MainTestCase):
 
     def test_status_prints_last_report(self):
