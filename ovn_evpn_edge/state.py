@@ -78,7 +78,6 @@ class State:
         self.routes = set()
         self.networks = set()
         self.missing_since = {}
-        self.bulk_since = None
         self.guard_checked = None
         self.report = {}
         self.load_error = None
@@ -116,8 +115,6 @@ class State:
         self.missing_since = {
             key: _check(since, (int, float))
             for key, since in _check(data['missing_since'], dict).items()}
-        self.bulk_since = _check(data['bulk_since'],
-                                 (int, float, type(None)))
         # Without it the timers start over, which is no reason to reject the
         # file.
         guard_checked = data.get('guard_checked')
@@ -133,7 +130,8 @@ class State:
             'routes': _dump_objects(self.routes),
             'networks': sorted(self.networks),
             'missing_since': self.missing_since,
-            'bulk_since': self.bulk_since,
+            # Not used any more, but earlier versions insist on it.
+            'bulk_since': None,
             'guard_checked': self.guard_checked,
             'report': self.report,
         }

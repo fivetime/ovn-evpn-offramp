@@ -113,8 +113,8 @@ class TestReconciler(unittest.TestCase):
 
     def _run_until_persistent(self, desired, **kwargs):
         """Run up to when even a bulk delete is done; return the last."""
-        self._run_through(desired, 0, 630, **kwargs)
-        return self._run(desired, at=60 + reconciler.BULK_PERSIST, **kwargs)
+        self._run_through(desired, 0, 629, **kwargs)
+        return self._run(desired, at=30 + reconciler.BULK_PERSIST, **kwargs)
 
     def _restart(self):
         self._use(self.k, self.f, state.State.load(self.path))
@@ -353,7 +353,7 @@ class TestReconciler(unittest.TestCase):
     def test_bulk_delete_refused_then_executed_after_persist(self):
         self._converge()
         self._run(NOTHING, at=0)
-        for start, end in ((31, 600), (601, 630)):
+        for start, end in ((31, 600), (601, 629)):
             report = self._run_through(NOTHING, start, end)
             self.assertEqual(8, len(report.refused))
             self.assertEqual([], self._writes())
@@ -386,7 +386,7 @@ class TestReconciler(unittest.TestCase):
         """Check that these deletes are only done after BULK_PERSIST."""
         texts = sorted(o if isinstance(o, str) else repr(o) for o in objects)
         self._run(desired, at=0)
-        for start, end in ((31, 600), (601, 630)):
+        for start, end in ((31, 600), (601, 629)):
             report = self._run_through(desired, start, end)
             self.assertEqual(len(texts), len(report.refused))
             for text in texts:
@@ -412,6 +412,30 @@ class TestReconciler(unittest.TestCase):
         self._assert_refused_until_persistent(
             without(D, *D.addresses), *D.addresses)
 
+    def _assert_later_objects_wait_in_full(self, later, *, left=()):
+        """Let A4 be unwanted from 0 on, and everything from later on.
+
+        :param left: what is still owned after the bulk delete.
+        """
+        self._converge()
+        others = self._owned() - {A4}
+        end = later + 30 + reconciler.BULK_PERSIST
+        for t in range(0, end, 15):
+            self._run(NOTHING if t >= later else without(D, A4), at=t)
+            self.assertLessEqual(others, self._owned(), t)
+        self._run(NOTHING, at=end)
+        self.assertEqual(set(left), self._owned())
+
+    def test_bad_data_while_an_address_waits(self):
+        self._assert_later_objects_wait_in_full(405)
+
+    def test_bad_data_just_before_an_address_is_deleted(self):
+        self._assert_later_objects_wait_in_full(615)
+
+    def test_bad_data_while_an_address_cannot_be_deleted(self):
+        self.k.fail_writes = {'del_address'}
+        self._assert_later_objects_wait_in_full(1200, left=D.addresses)
+
     def test_one_address_is_bulk(self):
         self._converge()
         self._assert_refused_until_persistent(without(D, A4), A4)
@@ -430,17 +454,14 @@ class TestReconciler(unittest.TestCase):
         self._run(without(D, R1), at=0)
         report = self._run(without(D, R1), at=31)
         self.assertEqual([repr(R1)], report.deleted)
-        self.assertIsNone(self.st.bulk_since)
 
     def test_bulk_counter_resets_when_condition_clears(self):
         self._converge()
         self._run(NOTHING, at=0)
         self._run(NOTHING, at=31)
-        self.assertEqual(31, self.st.bulk_since)
         self._run_through(D, 90, 300)
-        self.assertIsNone(self.st.bulk_since)
         self._run(NOTHING, at=310)
-        report = self._run_through(NOTHING, 341, 940)
+        report = self._run_through(NOTHING, 341, 939)
         self.assertEqual(8, len(report.refused))
         self.assertEqual([], self._writes())
 
@@ -450,7 +471,6 @@ class TestReconciler(unittest.TestCase):
             report = self._run(NOTHING, at=t, frr_only=t % 60 != 0)
             self.assertEqual([], self._writes())
         self.assertEqual(8, len(report.refused))
-        self.assertEqual(30, self.st.bulk_since)
 
     def test_frr_failure_does_not_get_around_bulk_guard(self):
         self.st.networks = {N4, N4B, N6}
@@ -548,7 +568,6 @@ class TestReconciler(unittest.TestCase):
             self.assertEqual([], self._writes() + report.held +
                              report.refused + report.deleted)
             self.assertEqual({}, self.st.missing_since)
-            self.assertIsNone(self.st.bulk_since)
             self.assertEqual(2, len(report.contested))
             self._assert_mentions(repr(R1), report.contested)
             self._assert_mentions(repr(R2), report.contested)
@@ -721,7 +740,6 @@ class TestReconciler(unittest.TestCase):
     def test_observe_does_not_touch_timers_or_ownership(self):
         self._converge()
         self._run(without(D, R1), at=10)
-        self.st.bulk_since = 5
         before = copy.deepcopy((self.st.missing_since, self._owned()))
         for desired in (NOTHING, D, None):
             for t in (20, 1000):
@@ -730,7 +748,6 @@ class TestReconciler(unittest.TestCase):
                                  len(report.would_delete))
                 self.assertEqual(before,
                                  (self.st.missing_since, self._owned()))
-                self.assertEqual(5, self.st.bulk_since)
         self.assertEqual([], self._writes())
 
     def test_observe_reports_no_delete_while_nb_unsynced(self):
@@ -819,7 +836,8 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(8, len(report.held))
         report = self._run(NOTHING, at=at + 31)
         self.assertEqual(8, len(report.refused))
-        self.assertEqual(at + 31 + self.step, self.st.bulk_since)
+        self.assertEqual({at + self.step},
+                         set(self.st.missing_since.values()))
         self.assertEqual([], self._writes())
 
     def test_clock_step_does_not_change_the_hold(self):
@@ -859,7 +877,7 @@ class TestReconciler(unittest.TestCase):
         self._run(NOTHING, at=0)
         self._run(NOTHING, at=31)
         self.step = 100000
-        report = self._run_through(NOTHING, 60, 630)
+        report = self._run_through(NOTHING, 60, 629)
         self.assertEqual(8, len(report.refused))
         self.assertEqual([], self._writes())
         self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
@@ -881,7 +899,6 @@ class TestReconciler(unittest.TestCase):
         report = self._run(NOTHING, at=1032)
         self.assertEqual(8, len(report.held))
         self.assertEqual({1000}, set(self.st.missing_since.values()))
-        self.assertIsNone(self.st.bulk_since)
 
     def test_quick_restart_keeps_timers(self):
         self._converge()
@@ -889,7 +906,7 @@ class TestReconciler(unittest.TestCase):
         self._run_through(NOTHING, 31, 460)
         self._restart()
         self._run(None, at=461, nb_synced=False)
-        self.assertEqual(8, len(self._run(NOTHING, at=630).refused))
+        self.assertEqual(8, len(self._run(NOTHING, at=629).refused))
         self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
 
     def test_long_stop_restarts_timers(self):
@@ -926,10 +943,10 @@ class TestReconciler(unittest.TestCase):
     def test_gap_restarts_bulk_timer_without_hold(self):
         self._converge()
         self._run(NOTHING, at=0, hold_time=0)
-        self.assertEqual(0, self.st.bulk_since)
+        self.assertEqual({0}, set(self.st.missing_since.values()))
         report = self._run(NOTHING, at=1000, hold_time=0)
         self.assertEqual(8, len(report.refused))
-        self.assertEqual(1000, self.st.bulk_since)
+        self.assertEqual({1000}, set(self.st.missing_since.values()))
 
     def test_guard_gap_can_be_longer_than_the_run_interval(self):
         desired = without(D, R1)
@@ -1009,7 +1026,7 @@ class TestReconciler(unittest.TestCase):
         new = model.Address(DEVICE, nb_fixture.V6GW + '/64')
         desired = dataclasses.replace(
             D, addresses=D.addresses - {A6} | {new})
-        report = self._run_through(desired, 0, 630)
+        report = self._run_through(desired, 0, 629)
         self.assertEqual(1, len(report.errors))
         self._clear_writes()
         report = self._run(desired, at=660)
@@ -1046,7 +1063,7 @@ class TestReconciler(unittest.TestCase):
         self._converge()
         self.k.wipe()
         self._run(NOTHING, at=0)
-        report = self._run_through(NOTHING, 31, 630)
+        report = self._run_through(NOTHING, 31, 629)
         self.assertEqual(8, len(report.refused))
         self.assertEqual(D.networks, self.f.all_networks)
         report = self._run(NOTHING, at=631)

@@ -18,13 +18,14 @@ the agent is ever deleted, and only if all of these agree:
 * the object has been unwanted for the hold time;
 * the deletes at once are not suspicious, which they are if they are many, the
   last ones of their kind, or include an address, whose loss would cut off a
-  whole pool; unless that has been so for BULK_PERSIST seconds;
+  whole pool; unless every one of them has been unwanted for BULK_PERSIST
+  seconds longer than the hold time;
 * what replaces it, if anything does, is installed.
 
 A route the agent has added also stays, unchanged, while several routers claim
 its destination: a tenant could otherwise take away the route of another one.
 
-Only time in which the guards were evaluated counts for the two timers: after
+Only time in which the guards were evaluated counts for both waits: after
 a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
 they start over. They hold wall clock times, so that they survive a restart,
 but are moved along when the wall clock is set.
@@ -42,8 +43,8 @@ from ovn_evpn_edge import kernel as kernel_module
 LOG = logging.getLogger(__name__)
 
 # More deletes at once than this, and than half of what the agent owns, are
-# refused until they have been due for BULK_PERSIST seconds; see _is_bulk() for
-# what else is.
+# refused until each of them has been due for BULK_PERSIST seconds; see
+# _is_bulk() for what else is.
 BULK_MIN = 3
 BULK_PERSIST = 600
 # Seconds between two runs that evaluate the delete guards, after which
@@ -410,7 +411,6 @@ class Reconciler:
         checked = self.state.guard_checked
         if checked is None or not 0 <= now - checked <= guard_gap:
             self.state.missing_since.clear()
-            self.state.bulk_since = None
         self.state.guard_checked = now
 
     def _follow_clock(self, offset):
@@ -425,8 +425,6 @@ class Reconciler:
             timers = self.state.missing_since
             for key in timers:
                 timers[key] += step
-            if self.state.bulk_since is not None:
-                self.state.bulk_since += step
             if self.state.guard_checked is not None:
                 self.state.guard_checked += step
         self._clock_offset = offset
@@ -446,7 +444,7 @@ class Reconciler:
             if self._configured(obj, devices))
         # What is already gone counts as well: that so much is unwanted is
         # what makes the desired state suspicious.
-        if self._refuse_bulk(due, owned, report):
+        if self._refuse_bulk(due, owned, hold_time, report):
             return False
 
         delete = {'addresses': self.kernel.del_address,
@@ -541,15 +539,16 @@ class Reconciler:
                 kinds['addresses'] > 0 or
                 any(count == owned[kind] for kind, count in kinds.items()))
 
-    def _refuse_bulk(self, due, owned, report):
-        """Whether these deletes are not to be believed yet."""
+    def _refuse_bulk(self, due, owned, hold_time, report):
+        """Whether these deletes are not to be believed yet.
+
+        The one that became unwanted last decides. Otherwise bad data could
+        benefit from the time that another object has waited, or is stuck.
+        """
         if not self._is_bulk(due, owned):
-            self.state.bulk_since = None
             return False
-        since = self.state.bulk_since
-        since = report.time if since is None else min(since, report.time)
-        self.state.bulk_since = since
-        if report.time - since >= BULK_PERSIST:
+        since = max(self.state.missing_since[repr(obj)] for _, obj in due)
+        if report.time - since >= hold_time + BULK_PERSIST:
             return False
         report.refused.extend(
             '%s: not deleted yet, as an address, all objects of a kind or too '

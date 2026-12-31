@@ -52,6 +52,8 @@ class MainTestCase(test_agent.AgentTestCase):
 
     def _main(self, *args):
         """Run main() and return its result and its output."""
+        # The real one would work on the network of this machine.
+        assert 'status' in args or isinstance(main.agent.Agent, mock.Mock)
         out, err = io.StringIO(), io.StringIO()
         with (contextlib.redirect_stdout(out),
               contextlib.redirect_stderr(err)):
@@ -79,7 +81,9 @@ class TestRun(MainTestCase):
         self._assert_refused('static_pools', network_device_mappings=None)
 
     def test_missing_config_file_returns_2(self):
-        result, _, err = self._main()
+        with mock.patch.object(main.agent, 'Agent') as cls:
+            result, _, err = self._main()
+        cls.assert_not_called()
         self.assertEqual(2, result)
         self.assertIn(self.path, err)
 

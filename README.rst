@@ -80,12 +80,13 @@ tools can remove it. The agent puts it back, but not at once:
 
 Some deletes are delayed or not done at all:
 
-* The gateway address of a pool is only removed after it has been unwanted for
-  at least ten minutes. The same holds if everything the agent owns of a kind
+* The gateway address of a pool is only removed after ``removal_hold_time``
+  plus ten minutes. The same holds if everything the agent owns of a kind
   (addresses, routes or networks), or a large part of all it owns, is to go at
-  once: that looks more like bad data than like a change. Until then the
-  status lists these under ``refused``, together with any other delete that is
-  due.
+  once: that looks more like bad data than like a change. Every object in the
+  batch, which is all that is due at the time, must have been unwanted for the
+  hold time plus ten minutes, so one that joins later makes all of them wait
+  again. Until then the status lists them under ``refused``.
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named
