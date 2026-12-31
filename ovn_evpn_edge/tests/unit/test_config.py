@@ -1,0 +1,106 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import ipaddress
+import os
+import tempfile
+import unittest
+
+from oslo_config import cfg
+
+from ovn_evpn_edge import config
+from ovn_evpn_edge import model
+
+
+def make_conf(argv):
+    conf = cfg.ConfigOpts()
+    config.register_opts(conf)
+    # Never pick up a configuration file installed on the test machine.
+    conf(args=argv, default_config_files=[], default_config_dirs=[])
+    return conf
+
+
+def make_conf_from_text(text):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'test.conf')
+        with open(path, 'w') as f:
+            f.write(text)
+        return make_conf(['--config-file', path])
+
+
+class TestConfig(unittest.TestCase):
+
+    def test_defaults(self):
+        conf = make_conf([])
+        self.assertEqual('observe', conf.mode)
+        self.assertEqual(60, conf.reconcile_interval)
+        self.assertEqual(15, conf.frr_reconcile_interval)
+        self.assertEqual(30, conf.removal_hold_time)
+        self.assertEqual('/var/lib/ovn-evpn-edge/state.json', conf.state_file)
+
+    def test_load_settings(self):
+        conf = make_conf_from_text("""
+[edge]
+network_device_mappings = neutron-f7b9:br-ext
+tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
+static_pools = 203.0.113.1/24:br-ext
+protected_prefixes = 10.0.0.0/8, fc00::/7
+""")
+        s = config.load_settings(conf)
+        self.assertEqual({'neutron-f7b9': 'br-ext'}, s.mappings)
+        self.assertEqual(
+            (ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
+            s.tenant_prefixes)
+        self.assertEqual((), s.pool_prefixes)
+        self.assertEqual((model.Address('br-ext', '203.0.113.1/24'),),
+                         s.static_pools)
+        self.assertEqual(2, len(s.protected_prefixes))
+
+        # IPv6 static pools are stored in canonical form.
+        s = config.load_settings(make_conf_from_text(
+            '[edge]\n'
+            'static_pools = 2001:DB8:0:0:2:1:0:1/96:br-ext\n'))
+        self.assertEqual(
+            (model.Address('br-ext', '2001:db8::2:1:0:1/96'),),
+            s.static_pools)
+
+    def test_load_settings_rejects_bad_entries(self):
+        for option, entry in (
+                ('network_device_mappings', 'nodevice'),
+                ('network_device_mappings', ':br-ext'),
+                ('network_device_mappings', 'neutron-a:'),
+                ('tenant_prefixes', '2400::/200'),
+                ('pool_prefixes', '203.0.113.1/24'),  # host bits set
+                ('protected_prefixes', 'garbage'),
+                ('static_pools', '203.0.113.1/24'),  # device missing
+                ('static_pools', '2001:db8::1/96'),  # device missing
+                ('static_pools', '203.0.113.1:br-ext'),  # prefix missing
+                # network and broadcast addresses, not hosts
+                ('static_pools', '203.0.113.0/24:br-ext'),
+                ('static_pools', '203.0.113.255/24:br-ext')):
+            with self.subTest(option=option, entry=entry):
+                conf = make_conf_from_text(
+                    '[edge]\n%s = %s\n' % (option, entry))
+                with self.assertRaises(ValueError) as ctx:
+                    config.load_settings(conf)
+                self.assertIn(option, str(ctx.exception))
+                self.assertIn(entry, str(ctx.exception))
+
+        # One network cannot be attached to two devices.
+        conf = make_conf_from_text(
+            '[edge]\nnetwork_device_mappings = net:br-a, net:br-b\n')
+        self.assertRaisesRegex(ValueError, 'net:br-b',
+                               config.load_settings, conf)
+
+    def test_mode_choices(self):
+        with self.assertRaises(Exception):
+            make_conf_from_text('[DEFAULT]\nmode = delete-everything').mode

@@ -1,17 +1,18 @@
 =============
-OVN BGP Agent
+ovn-evpn-edge
 =============
 
-The OVN BGP Agent allows to expose VMs/Containers through BGP on OVN
+ovn-evpn-edge is a small agent for the egress gateway of an OVN deployment. It
+subscribes to the OVN Northbound database and keeps the gateway addresses of
+the address pools, the routes to the tenant IPv6 networks and the BGP
+``network`` statements of FRR up to date. It never writes to the database, and
+it only removes what it added itself. It is derived from ovn-bgp-agent.
 
-* Free software: Apache license
-* Documentation: https://docs.openstack.org/ovn-bgp-agent
-* Source: https://opendev.org/openstack/ovn-bgp-agent
-* Bugs: https://bugs.launchpad.net/ovn-bgp-agent
+The agent reads an INI file given with ``--config-file``; every option is
+described in the sample ``etc/ovn-evpn-edge.conf.sample``. It starts in
+``observe`` mode, which only reports the changes it would make, until ``mode``
+is set to ``enforce``.
 
-Features
---------
-
-* Expose VMs with FIPs or on Provider Networks through BGP on OVN
-  environments.
-* Expose VMs on Tenant Networks through EVPN on OVN environments.
+To run the unit tests and the style checks, use ``tox -e py3,pep8``. The
+functional tests need root and change network devices, so run them in a
+throwaway network namespace: ``unshare -n tox -e functional``.

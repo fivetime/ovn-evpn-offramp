@@ -1,0 +1,190 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Configuration options and their parsing."""
+
+import ipaddress
+
+from oslo_config import cfg
+
+from ovn_evpn_edge import model
+
+CONF = cfg.CONF
+
+default_opts = [
+    cfg.StrOpt('mode',
+               choices=['observe', 'enforce'],
+               default='observe',
+               mutable=True,
+               help='"observe" only computes and reports the changes, '
+                    '"enforce" applies them.'),
+    cfg.IntOpt('reconcile_interval',
+               default=60,
+               min=1,
+               mutable=True,
+               help='Time (seconds) between full reconciliations.'),
+    cfg.IntOpt('frr_reconcile_interval',
+               default=15,
+               min=1,
+               mutable=True,
+               help='Time (seconds) between re-sync actions to ensure frr '
+                    'configuration is correct, in case frr is restart.'),
+    cfg.IntOpt('removal_hold_time',
+               default=30,
+               min=0,
+               mutable=True,
+               help='Time (seconds) an object must stay unwanted before it '
+                    'is removed.'),
+    cfg.IntOpt('bgp_as',
+               min=1,
+               max=4294967295,
+               help='AS number of the BGP router in the FRR configuration.'),
+    cfg.StrOpt('state_file',
+               default='/var/lib/ovn-evpn-edge/state.json',
+               help='File recording the objects added by the agent.'),
+]
+
+ovn_opts = [
+    cfg.StrOpt('ovn_nb_connection',
+               regex=r'^(tcp|ssl|unix):.+',
+               help='The connection string for the OVN_Northbound OVSDB.\n'
+                    'Use tcp:IP:PORT for TCP connection.\n'
+                    'Use unix:FILE for unix domain socket connection.'),
+    cfg.StrOpt('ovn_nb_private_key',
+               default='/etc/pki/tls/private/ovn-evpn-edge.key',
+               help='The PEM file with private key for SSL connection to '
+                    'OVN-NB-DB'),
+    cfg.StrOpt('ovn_nb_certificate',
+               default='/etc/pki/tls/certs/ovn-evpn-edge.crt',
+               help='The PEM file with certificate that certifies the '
+                    'private key specified in ovn_nb_private_key'),
+    cfg.StrOpt('ovn_nb_ca_cert',
+               default='/etc/ipa/ca.crt',
+               help='The PEM file with CA certificate that OVN should use to'
+                    ' verify certificates presented to it by SSL peers'),
+]
+
+edge_opts = [
+    cfg.ListOpt('network_device_mappings',
+                default=[],
+                mutable=True,
+                help='List of <network>:<device> entries: the external '
+                     'network (name of the Logical_Switch in the OVN NB '
+                     'database) and the gateway device attached to it.'),
+    cfg.ListOpt('tenant_prefixes',
+                default=[],
+                mutable=True,
+                help='Tenant IPv6 networks that routes may be added for. '
+                     'Empty means no tenant route is added.'),
+    cfg.ListOpt('pool_prefixes',
+                default=[],
+                mutable=True,
+                help='Networks the address pools must belong to. Empty means '
+                     'the OVN NB database is trusted.'),
+    cfg.ListOpt('static_pools',
+                default=[],
+                mutable=True,
+                help='List of <gateway address>/<prefix length>:<device> '
+                     'entries for address pools that the OVN NB database '
+                     'does not show, such as pools only used by floating '
+                     'IPs.'),
+    cfg.ListOpt('protected_prefixes',
+                default=[],
+                mutable=True,
+                help='Networks never to be touched (underlay, uplinks). '
+                     'Any address or route overlapping them is rejected.'),
+]
+
+
+def register_opts(conf=None):
+    conf = CONF if conf is None else conf
+    conf.register_opts(default_opts)
+    conf.register_opts(ovn_opts, 'ovn')
+    conf.register_opts(edge_opts, 'edge')
+
+
+def init(argv):
+    CONF(args=argv, project='ovn-evpn-edge')
+
+
+def _entries(values):
+    return [value.strip() for value in values if value.strip()]
+
+
+def _bad_entry(option, entry, reason):
+    return ValueError('invalid entry "%s" in [edge] %s: %s'
+                      % (entry, option, reason))
+
+
+def _parse_mappings(values):
+    mappings = {}
+    for entry in _entries(values):
+        network, _, device = entry.rpartition(':')
+        network, device = network.strip(), device.strip()
+        if not network or not device:
+            raise _bad_entry('network_device_mappings', entry,
+                             'expected <network>:<device>')
+        if mappings.setdefault(network, device) != device:
+            raise _bad_entry('network_device_mappings', entry,
+                             'the network is already mapped to %s'
+                             % mappings[network])
+    return mappings
+
+
+def _parse_prefixes(option, values):
+    prefixes = []
+    for entry in _entries(values):
+        try:
+            prefixes.append(ipaddress.ip_network(entry))
+        except ValueError as e:
+            raise _bad_entry(option, entry, e) from e
+    return tuple(prefixes)
+
+
+def _parse_static_pools(values):
+    pools = []
+    for entry in _entries(values):
+        # IPv6 addresses contain colons, the device is after the last one.
+        cidr, _, device = entry.rpartition(':')
+        cidr, device = cidr.strip(), device.strip()
+        if '/' not in cidr or not device or '/' in device:
+            raise _bad_entry('static_pools', entry,
+                             'expected <address>/<prefix length>:<device>')
+        try:
+            iface = ipaddress.ip_interface(cidr)
+        except ValueError as e:
+            raise _bad_entry('static_pools', entry, e) from e
+        network = iface.network
+        # /31, /32, /127 and /128 have no network or broadcast address.
+        if network.num_addresses > 2 and (
+                iface.ip == network.network_address or
+                (iface.version == 4 and
+                 iface.ip == network.broadcast_address)):
+            raise _bad_entry('static_pools', entry,
+                             'not a host address of its network')
+        pools.append(model.Address(device, iface.compressed))
+    return tuple(pools)
+
+
+def load_settings(conf):
+    """Parse the ``[edge]`` options.
+
+    :raises ValueError: naming the entry that cannot be parsed.
+    """
+    edge = conf.edge
+    return model.Settings(
+        mappings=_parse_mappings(edge.network_device_mappings),
+        tenant_prefixes=_parse_prefixes('tenant_prefixes',
+                                        edge.tenant_prefixes),
+        pool_prefixes=_parse_prefixes('pool_prefixes', edge.pool_prefixes),
+        protected_prefixes=_parse_prefixes('protected_prefixes',
+                                           edge.protected_prefixes),
+        static_pools=_parse_static_pools(edge.static_pools))
