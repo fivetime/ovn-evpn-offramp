@@ -190,6 +190,27 @@ class KernelTestCase(unittest.TestCase):
         self.addCleanup(self._ip, 'route', 'del', 'blackhole', DST)
         self._assert_add_refused(v6)
 
+    def test_add_route_refuses_when_route_with_other_metric_exists(self):
+        v6, v4 = self._v4_and_v6_routes()
+        # The kernel would add ours beside each of these: below 1024 (IPv6)
+        # the foreign route stays preferred, otherwise ours takes over.
+        for route, other, metric in ((v4, '100.64.0.3', '100'),
+                                     (v6, OTHER_VIA, '100'),
+                                     (v6, OTHER_VIA, '2000')):
+            with self.subTest(dst=route.dst, metric=metric):
+                existing = (route.dst, 'via', other, 'dev', DEVICE,
+                            'metric', metric)
+                self._ip('route', 'add', *existing)
+                self._assert_add_refused(route)
+                self._ip('route', 'del', *existing)
+
+    def test_add_route_refuses_when_create_loses_a_race(self):
+        self.kernel.add_address(V6)
+        with mock.patch.object(pyroute2.IPRoute, 'route', create=True,
+                               side_effect=NetlinkError(errno.EEXIST)):
+            self.assertRaises(kernel.RouteExists, self.kernel.add_route,
+                              ROUTE)
+
     def test_netlink_errors_surface_as_kernel_error(self):
         unreachable = model.Route(DST, '2001:db8::2', DEVICE)
         for method in (self.kernel.add_route, self.kernel.replace_route):

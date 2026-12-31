@@ -30,8 +30,6 @@ _SCOPE_UNIVERSE = 0
 _UNICAST = 1
 _ROUTE_TYPES = {1: 'unicast', 6: 'blackhole', 7: 'unreachable',
                 8: 'prohibit'}
-# The metric the kernel gives a route that is added without one.
-_DEFAULT_METRIC = {socket.AF_INET: 0, socket.AF_INET6: 1024}
 
 
 class KernelError(Exception):
@@ -107,16 +105,6 @@ def _main_routes(ipr, family):
             message['dst_len']), strict=False), message
 
 
-def _colliding_routes(ipr, args):
-    """Return the routes that keep a route with these arguments out."""
-    wanted = ipaddress.ip_network(args['dst'])
-    return [message
-            for dst, message in _main_routes(ipr, args['family'])
-            if dst == wanted and
-            (message.get_attr('RTA_PRIORITY') or 0) ==
-            _DEFAULT_METRIC[args['family']]]
-
-
 def _is_route(message, index, via):
     """Whether the message is the single-path route through via."""
     if message['type'] != _UNICAST or message.get_attr('RTA_MULTIPATH'):
@@ -137,6 +125,28 @@ def _describe(ipr, message):
                 'IFLA_IFNAME'))
     words.append('metric %d' % (message.get_attr('RTA_PRIORITY') or 0))
     return ' '.join(words)
+
+
+def _refuse_other_routes(ipr, args, index, device, action):
+    """Look at the main-table routes to the destination of a route to add.
+
+    Every one counts, whatever its device, type, metric or protocol: a route
+    beside somebody else's takes its traffic if its metric is lower.
+
+    :returns: True if the route to add is there, and nothing else; False if
+              the destination has no route.
+    :raises RouteExists: there is any other route.
+    """
+    wanted = ipaddress.ip_network(args['dst'])
+    existing = [message
+                for dst, message in _main_routes(ipr, args['family'])
+                if dst == wanted]
+    if not existing:
+        return False
+    if len(existing) == 1 and _is_route(existing[0], index, args['gateway']):
+        return True
+    raise RouteExists('%s: cannot %s, there is: %s' % (
+        device, action, ', '.join(_describe(ipr, m) for m in existing)))
 
 
 def _next_hops(message):
@@ -201,25 +211,25 @@ class Kernel:
     def add_route(self, route):
         """Add the route without touching any route that is there.
 
-        Nothing is done if exactly this route is installed already.
+        Nothing is done if exactly this route is installed already, and alone.
 
         :raises RouteExists: something else is installed for the destination.
         """
         action = 'add route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
             args = _route_args(route, index)
+            look = (ipr, args, index, route.device, action)
+            if _refuse_other_routes(*look):
+                return
             try:
                 ipr.route('add', proto=ROUTE_PROTO, **args)
             except NetlinkError as e:
                 if e.code != errno.EEXIST:
                     raise
-                existing = _colliding_routes(ipr, args)
-                if (len(existing) == 1 and
-                        _is_route(existing[0], index, route.via)):
-                    return
-                found = ', '.join(_describe(ipr, m) for m in existing)
-                raise RouteExists('%s: cannot %s, there is: %s' % (
-                    route.device, action, found or 'unknown')) from e
+                # Somebody added a route since we looked.
+                if not _refuse_other_routes(*look):
+                    raise RouteExists('%s: cannot %s: %s' % (
+                        route.device, action, e)) from e
 
     def replace_route(self, route):
         """Add the route, or overwrite what is installed for its destination.
