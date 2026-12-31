@@ -1,0 +1,268 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import configparser
+import contextlib
+import datetime
+import io
+import ipaddress
+import os
+import re
+import signal
+from unittest import mock
+
+from ovn_evpn_edge import agent
+from ovn_evpn_edge.cmd import main
+from ovn_evpn_edge import config
+from ovn_evpn_edge.tests.unit import nb_fixture
+from ovn_evpn_edge.tests.unit import test_agent
+from ovn_evpn_edge.tests.unit import test_config
+
+ETC = os.path.join(os.path.dirname(__file__), '../../../etc')
+SAMPLE = os.path.join(ETC, 'ovn-evpn-edge.conf.sample')
+UNIT = os.path.join(ETC, 'systemd/ovn-evpn-edge.service')
+
+DOCUMENTATION = [ipaddress.ip_network(prefix) for prefix in (
+    '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32')]
+
+
+class MainTestCase(test_agent.AgentTestCase):
+
+    def setUp(self):
+        super().setUp()
+        # Leave the signals and the logging of the test runner alone.
+        for target, name in ((signal, 'signal'), (main.logging, 'setup')):
+            patcher = mock.patch.object(target, name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def _main(self, *args):
+        """Run main() and return its result and its output."""
+        out, err = io.StringIO(), io.StringIO()
+        with (contextlib.redirect_stdout(out),
+              contextlib.redirect_stderr(err)):
+            result = main.main(['--config-file', self.path, *args])
+        return result, out.getvalue(), err.getvalue()
+
+
+class TestRun(MainTestCase):
+
+    def _assert_refused(self, text, **options):
+        self._configure(**options)
+        with mock.patch.object(main.agent, 'Agent') as cls:
+            result, out, err = self._main()
+        self.assertEqual(2, result)
+        self.assertEqual('', out)
+        self.assertEqual(1, len(err.splitlines()), err)
+        self.assertIn(text, err)
+        cls.assert_not_called()
+
+    def test_invalid_config_returns_2(self):
+        self._assert_refused('garbage', tenant_prefixes='garbage')
+        self._assert_refused('mode', mode='delete-everything')
+        self._assert_refused('reconcile_interval', reconcile_interval=0)
+        self._assert_refused('ovn_nb_connection', ovn_nb_connection='nohost')
+        self._assert_refused('static_pools', network_device_mappings=None)
+
+    def test_missing_config_file_returns_2(self):
+        result, _, err = self._main()
+        self.assertEqual(2, result)
+        self.assertIn(self.path, err)
+
+    def test_missing_bgp_as_returns_2(self):
+        self._assert_refused('bgp_as', bgp_as=None)
+
+    def test_missing_nb_connection_returns_2(self):
+        self._assert_refused('ovn_nb_connection', ovn_nb_connection=None)
+
+    def _run_until(self, signum):
+        self._configure()
+
+        def deliver():
+            handlers = {call.args[0]: call.args[1]
+                        for call in self.signal.call_args_list}
+            handlers[signum](signum, None)
+        self.nb.start = deliver
+
+        real = agent.Agent
+
+        def create(conf):
+            return real(conf, nb=self.nb, kernel=self.k, frr=self.f)
+        with mock.patch.object(main.agent, 'Agent', side_effect=create):
+            return self._main()
+
+    def test_normal_stop_returns_0(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                self.assertEqual((0, '', ''), self._run_until(signum))
+        self.assertEqual([], self._writes())
+
+    def test_sighup_during_startup_is_not_lost(self):
+        # Without a handler it would end the process for good.
+        a = mock.Mock()
+
+        def create(conf):
+            signum, handler = self.signal.call_args.args
+            self.assertEqual(signal.SIGHUP, signum)
+            handler(signum, None)
+            return a
+        self._configure()
+        with mock.patch.object(main.agent, 'Agent', side_effect=create):
+            self.assertEqual(0, self._main()[0])
+        self.assertEqual([mock.call.request_reload(), mock.call.run()],
+                         a.method_calls)
+
+    def test_agent_builds_the_real_backends(self):
+        self._configure()
+        conf = test_config.make_conf(['--config-file', self.path])
+        a = agent.Agent(conf)
+        self.assertIsInstance(a.reconciler.kernel, agent.kernel_module.Kernel)
+        self.assertEqual(64500, a.reconciler.frr.bgp_as)
+
+
+class TestStatus(MainTestCase):
+
+    def test_status_prints_last_report(self):
+        self._converged()
+        before = os.stat(self.state_file)
+        result, out, err = self._main('status')
+        self.assertEqual((0, ''), (result, err))
+        self.assertIn(DEVICE_CIDR, out)
+        self.assertIn(nb_fixture.DEVICE, out)
+        self.assertIn(datetime.datetime.fromtimestamp(
+            self.t).astimezone().isoformat(timespec='seconds'), out)
+        self.assertIn('mode: enforce', out)
+        self.assertIn('nb_synced: true', out)
+        self.assertIn('added: 8', out)
+        self.assertIn('owned: 8', out)
+        # Reading only: neither replaced nor changed.
+        after = os.stat(self.state_file)
+        self.assertEqual((before.st_ino, before.st_mtime_ns),
+                         (after.st_ino, after.st_mtime_ns))
+        self.assertEqual({'test.conf', 'state.json'},
+                         set(os.listdir(self.dir)))
+
+    def test_status_does_not_need_a_valid_agent_configuration(self):
+        self._converged()
+        self._configure(bgp_as=None, ovn_nb_connection=None,
+                        tenant_prefixes='garbage')
+        self.assertEqual(0, self._main('status')[0])
+
+    def test_status_without_state_file_returns_1(self):
+        self._configure()
+        result, out, err = self._main('status')
+        self.assertEqual((1, ''), (result, out))
+        self.assertIn(self.state_file, err)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_status_with_corrupt_state_returns_1(self):
+        self._configure()
+        with open(self.state_file, 'w') as f:
+            f.write('{"version": 1')
+        result, out, err = self._main('status')
+        self.assertEqual((1, ''), (result, out))
+        self.assertIn(self.state_file, err)
+        with open(self.state_file) as f:
+            self.assertEqual('{"version": 1', f.read())
+
+    def test_status_shows_frr_check(self):
+        a = self._converged()
+        self.assertNotIn('frr_check', self._main('status')[1])
+        self.t += 15
+        self.f.down = True
+        a.reconcile_once(frr_only=True)
+        _, out, _ = self._main('status')
+        check = out[out.index('frr_check:'):]
+        self.assertIn(datetime.datetime.fromtimestamp(
+            self.t).astimezone().isoformat(timespec='seconds'), check)
+        self.assertIn('frr is down', check)
+
+    def test_format_status_shows_conflicts_errors_and_pending(self):
+        lists = ('added', 'deleted', 'would_add', 'would_delete', 'held',
+                 'refused', 'conflicts', 'errors', 'problems')
+        report = {'time': 1000, 'enforce': False, 'nb_synced': False,
+                  'desired': None, 'actual': {}}
+        report.update({name: ['one %s' % name, 'two %s' % name]
+                       for name in lists})
+        text = main.format_status(report, 1042)
+        self.assertIn('(42 s ago)', text)
+        self.assertIn('mode: observe', text)
+        self.assertIn('nb_synced: false', text)
+        for name in lists:
+            self.assertRegex(text, r'(?m)^%s: 2\n.*one %s\n.*two %s$'
+                             % (name, name, name))
+
+    def test_format_status_without_a_report(self):
+        self.assertIn('no report', main.format_status({}, 0))
+
+
+DEVICE_CIDR = nb_fixture.V4GW + '/15'
+
+
+class TestSamples(test_agent.AgentTestCase):
+
+    def _read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def test_sample_config_loads_and_has_no_real_addresses(self):
+        conf = test_config.make_conf(['--config-file', SAMPLE])
+        main.check_config(conf)
+        settings = config.load_settings(conf)
+        self.assertEqual('observe', conf.mode)
+        self.assertTrue(settings.mappings and settings.static_pools and
+                        settings.tenant_prefixes and settings.pool_prefixes and
+                        settings.protected_prefixes)
+        self.assertIn(conf.bgp_as, range(64496, 64512))
+
+        text = self._read(SAMPLE)
+        found = [ipaddress.ip_interface(token) for token in re.findall(
+            r'\d+(?:\.\d+){3}(?:/\d+)?'
+            r'|(?<![\w:])[0-9a-fA-F]{1,4}:[0-9a-fA-F:]*:[0-9a-fA-F:]*'
+            r'(?<=[0-9a-fA-F:])(?:/\d+)?', text)]
+        self.assertGreater(len(found), 5)
+        for interface in found:
+            self.assertTrue(any(
+                interface.version == prefix.version and
+                interface.network.subnet_of(prefix)
+                for prefix in DOCUMENTATION), interface)
+
+    def test_sample_config_has_every_option_with_a_comment(self):
+        lines = self._read(SAMPLE).splitlines()
+        for opt in (config.default_opts + config.ovn_opts +
+                    config.edge_opts):
+            with self.subTest(opt.name):
+                index = [i for i, line in enumerate(lines)
+                         if re.match(r'%s\s*=' % opt.name, line)]
+                self.assertEqual(1, len(index))
+                self.assertTrue(lines[index[0] - 1].startswith('# '))
+
+    def test_unit_file_has_no_stop_or_binding_directives(self):
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.optionxform = str
+        unit.read_string(self._read(UNIT))
+        self.assertEqual({
+            'Unit': {'After': 'frr.service network-online.target'},
+            'Service': {
+                'Type': 'simple',
+                'ExecStart': '/opt/ovn-evpn-edge/bin/ovn-evpn-edge '
+                             '--config-file '
+                             '/etc/ovn-evpn-edge/ovn-evpn-edge.conf',
+                'ExecReload': '/bin/kill -HUP $MAINPID',
+                'Restart': 'on-failure',
+                'User': 'root',
+                'SupplementaryGroups': 'frrvty',
+                'CapabilityBoundingSet': 'CAP_NET_ADMIN',
+                'AmbientCapabilities': 'CAP_NET_ADMIN',
+                'NoNewPrivileges': 'yes',
+                'StateDirectory': 'ovn-evpn-edge'}},
+            {name: dict(unit[name]) for name in unit.sections()})

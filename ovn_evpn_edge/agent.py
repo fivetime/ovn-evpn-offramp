@@ -1,0 +1,227 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The agent: decides when to reconcile, and with which configuration.
+
+Starting, stopping and reloading change nothing by themselves. The kernel and
+FRR are only touched by the reconciler, for a difference it has found.
+"""
+
+import dataclasses
+import logging
+import math
+import queue
+import threading
+import time
+
+from ovn_evpn_edge import config
+from ovn_evpn_edge import frr as frr_module
+from ovn_evpn_edge import kernel as kernel_module
+from ovn_evpn_edge import model
+from ovn_evpn_edge import nb as nb_module
+from ovn_evpn_edge import reconciler
+from ovn_evpn_edge import state
+
+LOG = logging.getLogger(__name__)
+
+# Seconds to wait after a change in the OVN NB database for more of them.
+DEBOUNCE = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
+class Options:
+    """The options that a reload can change, all from one reading."""
+
+    enforce: bool
+    reconcile_interval: int
+    frr_reconcile_interval: int
+    hold_time: int
+    settings: model.Settings
+
+    @classmethod
+    def load(cls, conf):
+        """Read and check the options.
+
+        :raises ValueError: naming the option that is not valid.
+        """
+        return cls(enforce=conf.mode == 'enforce',
+                   reconcile_interval=conf.reconcile_interval,
+                   frr_reconcile_interval=conf.frr_reconcile_interval,
+                   hold_time=conf.removal_hold_time,
+                   settings=config.load_settings(conf))
+
+    @property
+    def devices(self):
+        """The names of the devices the agent may touch."""
+        return (set(self.settings.mappings.values()) |
+                {pool.device for pool in self.settings.static_pools})
+
+    @property
+    def guard_gap(self):
+        """See Reconciler.run(): long enough for a few missed runs."""
+        return max(reconciler.GUARD_GAP,
+                   3 * max(self.reconcile_interval,
+                           self.frr_reconcile_interval))
+
+
+class Agent:
+    """Reconciles on changes in the OVN NB database and periodically.
+
+    There is one State and one Reconciler for the life of the agent: they
+    know what was added even if it could not be saved.
+
+    :param nb: the NB client, :param kernel: the kernel and :param frr: FRR;
+               the real ones by default.
+    :param now: the wall clock of the reconciler.
+    """
+
+    def __init__(self, conf, nb=None, kernel=None, frr=None, now=time.time):
+        self.conf = conf
+        self.options = Options.load(conf)
+        self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
+        self.reconciler = reconciler.Reconciler(
+            kernel_module.Kernel() if kernel is None else kernel,
+            frr_module.Frr(conf.bgp_as) if frr is None else frr,
+            state.State.load(conf.state_file), now=now)
+        # Held during a reconciliation.
+        self._lock = threading.Lock()
+        # The last contents of the OVN NB database seen by this process.
+        self._snapshot = None
+
+        # Requests to the loop. Each is a flag that is set first, and then an
+        # item in the queue to wake the loop up. A signal handler may
+        # interrupt the very thread that waits: that can deadlock with a
+        # threading.Event, but SimpleQueue.put() is reentrant.
+        self._stopping = False
+        self._reload_requested = False
+        self._changed = False
+        self._wakeups = queue.SimpleQueue()
+
+        # Monotonic times for the loop.
+        self._last_full = self._last_frr = -math.inf
+        self._change_due = math.inf
+
+    # Requests, from any thread or signal handler
+
+    def notify(self):
+        """Tell the loop that the OVN NB database has changed."""
+        self._changed = True
+        self._wakeups.put(None)
+
+    def request_reload(self):
+        """Tell the loop to call reload()."""
+        self._reload_requested = True
+        self._wakeups.put(None)
+
+    def stop(self):
+        """Make run() return, leaving the kernel and FRR as they are."""
+        self._stopping = True
+        self._wakeups.put(None)
+
+    # Work
+
+    def reconcile_once(self, frr_only=False):
+        """Reconcile now and return the Report."""
+        with self._lock:
+            options = self.options
+            nb_synced = self._update_snapshot()
+            desired = None
+            if self._snapshot is not None:
+                desired = model.compute_desired(self._snapshot,
+                                                options.settings)
+            return self.reconciler.run(
+                desired, devices=options.devices, nb_synced=nb_synced,
+                enforce=options.enforce, hold_time=options.hold_time,
+                frr_only=frr_only, guard_gap=options.guard_gap)
+
+    def _update_snapshot(self):
+        """Take a new snapshot if possible and return whether it was."""
+        if not self.nb.synced():
+            return False
+        try:
+            self._snapshot = self.nb.snapshot()
+        except RuntimeError as e:
+            # The connection was lost since we asked.
+            LOG.info('keeping the last OVN NB data: %s', e)
+            return False
+        return True
+
+    def reload(self):
+        """Read the configuration files again and reconcile.
+
+        If anything in them is wrong, all options keep their values.
+        """
+        try:
+            # This warns about changed options that need a restart.
+            self.conf.mutate_config_files()
+            options = Options.load(self.conf)
+        except (Exception, SystemExit) as e:
+            LOG.error('configuration not reloaded, the previous one stays in '
+                      'effect: %s: %s', type(e).__name__, e)
+            return
+        self.options = options
+        LOG.info('configuration reloaded, mode %s',
+                 'enforce' if options.enforce else 'observe')
+        self._try_reconcile()
+
+    def _try_reconcile(self, frr_only=False):
+        """Reconcile unless stopping; log what goes wrong."""
+        if self._stopping:
+            return
+        if not frr_only:
+            # Before the snapshot is taken: a later change is a new one.
+            self._changed = False
+            self._change_due = math.inf
+        try:
+            self.reconcile_once(frr_only)
+        except Exception:
+            LOG.exception('reconciliation failed, trying again later')
+        self._last_frr = time.monotonic()
+        if not frr_only:
+            self._last_full = self._last_frr
+
+    def run(self):
+        """Work until stop() is called. Can be called once."""
+        self.nb.start()
+        try:
+            while not self._stopping:
+                self._step()
+        finally:
+            LOG.info('stopping, addresses, routes and BGP networks stay')
+            self.nb.stop()
+
+    def _step(self):
+        """Do what is due, or wait until something is."""
+        if self._reload_requested:
+            self._reload_requested = False
+            self.reload()
+            return
+        now = time.monotonic()
+        if self._changed and self._change_due == math.inf:
+            self._change_due = now + DEBOUNCE
+        full_due = min(self._change_due,
+                       self._last_full + self.options.reconcile_interval)
+        frr_due = self._last_frr + self.options.frr_reconcile_interval
+        if now >= full_due:
+            self._try_reconcile()
+        elif now >= frr_due:
+            self._try_reconcile(frr_only=True)
+        else:
+            self._wait(min(full_due, frr_due) - now)
+
+    def _wait(self, timeout):
+        try:
+            self._wakeups.get(timeout=timeout)
+            # The flags are set by now for all of these.
+            while True:
+                self._wakeups.get_nowait()
+        except queue.Empty:
+            pass

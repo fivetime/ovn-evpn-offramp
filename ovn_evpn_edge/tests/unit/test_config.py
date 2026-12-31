@@ -102,5 +102,31 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                                config.load_settings, conf)
 
     def test_mode_choices(self):
-        with self.assertRaises(Exception):
-            make_conf_from_text('[DEFAULT]\nmode = delete-everything').mode
+        conf = make_conf_from_text('[DEFAULT]\nmode = delete-everything')
+        with self.assertRaises(cfg.ConfigFileValueError):
+            conf.mode
+
+    def test_load_settings_needs_something_to_manage(self):
+        conf = make_conf_from_text('[edge]\ntenant_prefixes = 2001:db8::/48\n')
+        self.assertRaisesRegex(
+            ValueError, 'network_device_mappings and static_pools',
+            config.load_settings, conf)
+
+    def test_mutable_options(self):
+        # Everything else needs a restart.
+        self.assertEqual(
+            {'mode', 'reconcile_interval', 'frr_reconcile_interval',
+             'removal_hold_time'},
+            {opt.name for opt in config.default_opts if opt.mutable})
+        self.assertEqual([], [opt.name for opt in config.ovn_opts
+                              if opt.mutable])
+        self.assertEqual(
+            {'network_device_mappings', 'tenant_prefixes', 'pool_prefixes',
+             'static_pools', 'protected_prefixes'},
+            {opt.name for opt in config.edge_opts if opt.mutable})
+
+    def test_ovn_option_names(self):
+        conf = make_conf([])
+        self.assertEqual({'ovn_nb_connection', 'ovn_nb_private_key',
+                          'ovn_nb_certificate', 'ovn_nb_ca_cert'},
+                         set(conf.ovn))

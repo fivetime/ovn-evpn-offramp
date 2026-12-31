@@ -1,0 +1,16 @@
+# Stopping the agent changes neither the kernel nor FRR, and neither depends on
+# the agent: do not add ExecStop=, ExecStopPost=, BindsTo= or PartOf=.
+[Unit]
+After=frr.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/ovn-evpn-edge/bin/ovn-evpn-edge --config-file /etc/ovn-evpn-edge/ovn-evpn-edge.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+User=root
+SupplementaryGroups=frrvty
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+StateDirectory=ovn-evpn-edge

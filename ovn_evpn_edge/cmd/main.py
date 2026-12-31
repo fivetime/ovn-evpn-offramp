@@ -1,0 +1,149 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The ovn-evpn-edge command."""
+
+import datetime
+import os
+import signal
+import sys
+import time
+
+from oslo_config import cfg
+from oslo_log import log as logging
+
+from ovn_evpn_edge import agent
+from ovn_evpn_edge import config
+from ovn_evpn_edge import state
+
+_COMMAND = cfg.StrOpt('command', positional=True, required=False,
+                      choices=['status'],
+                      help='"status" prints the last report of the agent '
+                           'instead of running it.')
+
+_LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
+          'conflicts', 'errors', 'problems')
+_KINDS = ('addresses', 'routes', 'networks')
+
+
+def check_config(conf):
+    """Check all that the agent needs to run.
+
+    :raises ValueError: with a message for the user.
+    """
+    if conf.bgp_as is None:
+        raise ValueError('[DEFAULT] bgp_as is not set')
+    if not conf.ovn.ovn_nb_connection:
+        raise ValueError('[ovn] ovn_nb_connection is not set')
+    agent.Options.load(conf)
+
+
+def install_signal_handlers(a):
+    """Let the signals of systemd set the flags of the agent."""
+    signal.signal(signal.SIGHUP, lambda signum, frame: a.request_reload())
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda signum, frame: a.stop())
+
+
+def _format_time(timestamp, now):
+    text = datetime.datetime.fromtimestamp(timestamp).astimezone().isoformat(
+        timespec='seconds')
+    return '%s (%d s ago)' % (text, now - timestamp)
+
+
+def _format_list(name, entries):
+    return ['%s: %d' % (name, len(entries)),
+            *('  - %s' % entry for entry in entries)]
+
+
+def _format_objects(name, objects):
+    """Format lists of addresses, routes and networks as one list."""
+    return _format_list(name, [entry for kind in _KINDS
+                               for entry in objects.get(kind, ())])
+
+
+def format_status(report, now, owned=None):
+    """Format the report in a state file for people.
+
+    :param now: the current time, for the age of the report.
+    :param owned: what the agent has added, as lists of strings under
+                  'addresses', 'routes' and 'networks'.
+    """
+    lines = []
+    if 'time' in report:
+        lines += ['time: %s' % _format_time(report['time'], now),
+                  'mode: %s' % ('enforce' if report['enforce'] else
+                                'observe'),
+                  'nb_synced: %s' % str(report['nb_synced']).lower()]
+        for name in _LISTS:
+            lines += _format_list(name, report[name])
+        if report['desired'] is None:
+            lines.append('desired: not known yet')
+        else:
+            lines += _format_objects('desired', report['desired'])
+        lines += _format_objects('actual', report['actual'])
+    else:
+        lines.append('no report of a full reconciliation yet')
+    if owned is not None:
+        lines += _format_objects('owned', owned)
+    check = report.get('frr_check')
+    if check:
+        lines.append('frr_check: %s' % _format_time(check['time'], now))
+        lines += _format_list('frr_check errors', check['errors'])
+    return '\n'.join(lines)
+
+
+def _fail(message, code):
+    print('ovn-evpn-edge: %s' % message, file=sys.stderr)
+    return code
+
+
+def _status(path):
+    """Print the state file, which is only read."""
+    st = state.State.load(path)
+    if st.load_error:
+        return _fail('cannot use the state file: %s' % st.load_error, 1)
+    if not os.path.exists(path):
+        return _fail('%s: no such file, the agent has not run yet' % path, 1)
+    owned = {
+        'addresses': sorted(map(repr, st.addresses)),
+        'routes': sorted(map(repr, st.routes)),
+        'networks': sorted(st.networks)}
+    print(format_status(st.report, time.time(), owned))
+    return 0
+
+
+def main(argv=None):
+    """Run the agent or print its status; return the exit status."""
+    conf = cfg.ConfigOpts()
+    config.register_opts(conf)
+    logging.register_options(conf)
+    conf.register_cli_opt(_COMMAND)
+    try:
+        config.init(sys.argv[1:] if argv is None else argv, conf)
+        if conf.command == 'status':
+            return _status(conf.state_file)
+        # The default action ends the process, and systemd takes that for a
+        # normal exit and does not restart it.
+        early_reloads = []
+        signal.signal(signal.SIGHUP,
+                      lambda signum, frame: early_reloads.append(signum))
+        logging.setup(conf, 'ovn-evpn-edge')
+        check_config(conf)
+    except (cfg.Error, ValueError) as e:
+        return _fail(' '.join(str(e).split()), 2)
+
+    a = agent.Agent(conf)
+    install_signal_handlers(a)
+    if early_reloads:
+        a.request_reload()
+    a.run()
+    return 0

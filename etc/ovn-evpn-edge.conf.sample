@@ -1,0 +1,83 @@
+# Sample configuration of ovn-evpn-edge. All addresses, AS numbers and names
+# are examples from the ranges reserved for documentation: replace them.
+#
+# Apply changes with "systemctl reload ovn-evpn-edge". If anything in the file
+# is wrong, all options keep their previous values and an error is logged.
+# Options marked "needs a restart" are not changed by a reload. Neither a
+# reload nor a restart removes anything from the kernel or FRR by itself.
+#
+# Comments must be on lines of their own.
+
+[DEFAULT]
+
+# "observe", the default, makes no changes: it only computes and reports what
+# it would do. "enforce" applies the changes. Look at the output of
+# "ovn-evpn-edge status" before switching to "enforce".
+mode = observe
+
+# Seconds between two full reconciliations. Changes in the OVN NB database
+# cause one within about a second in any case.
+reconcile_interval = 60
+
+# Seconds between two checks of the BGP networks in FRR, which forgets what
+# the agent added when it is restarted.
+frr_reconcile_interval = 15
+
+# Seconds an object of the agent must stay unwanted before it is removed.
+removal_hold_time = 30
+
+# AS number of the BGP router in the FRR configuration. Required, needs a
+# restart.
+bgp_as = 64500
+
+# File recording what the agent has added; only that is ever removed. Without
+# it nothing is. Needs a restart.
+state_file = /var/lib/ovn-evpn-edge/state.json
+
+
+[ovn]
+# All options of this section need a restart.
+
+# OVN Northbound database: ssl:IP:PORT, tcp:IP:PORT or unix:FILE, several
+# separated by commas. Remotes must be IP addresses, the OVS library does not
+# resolve names. Use a read-only relay: the agent never writes to the
+# database. Required.
+ovn_nb_connection = ssl:192.0.2.10:6641
+
+# Private key (PEM) of the client certificate, for ssl.
+ovn_nb_private_key = /etc/ovn-evpn-edge/client.key
+
+# Client certificate (PEM), for ssl.
+ovn_nb_certificate = /etc/ovn-evpn-edge/client.crt
+
+# CA certificate (PEM) that signed the certificate of the server, for ssl.
+ovn_nb_ca_cert = /etc/ovn-evpn-edge/ca.crt
+
+
+[edge]
+# The agent only touches the devices named in network_device_mappings and
+# static_pools; at least one of the two must be set. Lists are separated by
+# commas.
+
+# <network>:<device>: an external network, by the name of its Logical_Switch
+# in the OVN NB database, and the device of the gateway that is attached to it.
+network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
+
+# IPv6 networks that routes to tenant subnets may be added for. Tenants choose
+# their subnets themselves, so list only what is yours to give out. Empty
+# means that no tenant route is added.
+tenant_prefixes = 2001:db8:2::/48
+
+# Networks that the address pools must belong to. Empty means that the
+# external networks in the OVN NB database are trusted.
+pool_prefixes = 198.51.100.0/24, 203.0.113.0/24, 2001:db8:1::/48
+
+# <gateway address>/<prefix length>:<device>, for address pools that no router
+# has an address in, for example those only used for floating IPs. The OVN NB
+# database does not show them.
+static_pools = 203.0.113.1/24:br-ext
+
+# Networks never to be touched. This must list the management and underlay
+# ranges of the gateway itself: any address, route or BGP network that
+# overlaps them is rejected.
+protected_prefixes = 192.0.2.0/24, 2001:db8:ffff::/48

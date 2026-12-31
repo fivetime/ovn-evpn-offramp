@@ -1,3 +1,5 @@
+# Copyright 2021 Red Hat, Inc.
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -111,8 +113,9 @@ def register_opts(conf=None):
     conf.register_opts(edge_opts, 'edge')
 
 
-def init(argv):
-    CONF(args=argv, project='ovn-evpn-edge')
+def init(argv, conf=None):
+    conf = CONF if conf is None else conf
+    conf(args=argv, project='ovn-evpn-edge')
 
 
 def _entries(values):
@@ -177,10 +180,11 @@ def _parse_static_pools(values):
 def load_settings(conf):
     """Parse the ``[edge]`` options.
 
-    :raises ValueError: naming the entry that cannot be parsed.
+    :raises ValueError: naming the entry that cannot be parsed, or if there
+                        is no device to manage.
     """
     edge = conf.edge
-    return model.Settings(
+    settings = model.Settings(
         mappings=_parse_mappings(edge.network_device_mappings),
         tenant_prefixes=_parse_prefixes('tenant_prefixes',
                                         edge.tenant_prefixes),
@@ -188,3 +192,7 @@ def load_settings(conf):
         protected_prefixes=_parse_prefixes('protected_prefixes',
                                            edge.protected_prefixes),
         static_pools=_parse_static_pools(edge.static_pools))
+    if not settings.mappings and not settings.static_pools:
+        raise ValueError('[edge] network_device_mappings and static_pools '
+                         'are both empty, there is nothing to manage')
+    return settings

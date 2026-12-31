@@ -1,0 +1,552 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import dataclasses
+import ipaddress
+import logging
+import os
+import signal
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from ovn_evpn_edge import agent
+from ovn_evpn_edge.cmd import main
+from ovn_evpn_edge import model
+from ovn_evpn_edge import reconciler
+from ovn_evpn_edge.tests.unit import fakes
+from ovn_evpn_edge.tests.unit import nb_fixture
+from ovn_evpn_edge.tests.unit import test_config
+
+DEVICE = nb_fixture.DEVICE
+D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
+EMPTY = model.Snapshot((), {})
+MAPPING = '%s:%s' % (nb_fixture.EXTERNAL_SWITCH, DEVICE)
+TENANT = ', '.join(map(str, nb_fixture.settings().tenant_prefixes))
+NEW_TENANT = '2001:db8:5::/48'
+NEW_SUBNET = '2001:db8:5:1::/64'
+
+
+def config_text(**options):
+    """Return a configuration file with some options changed.
+
+    None leaves an option out.
+    """
+    values = {
+        'DEFAULT': {'mode': 'enforce', 'bgp_as': 64500, 'state_file': None,
+                    'reconcile_interval': None,
+                    'frr_reconcile_interval': None,
+                    'removal_hold_time': None},
+        'ovn': {'ovn_nb_connection': 'tcp:127.0.0.1:1'},
+        'edge': {'network_device_mappings': MAPPING,
+                 'tenant_prefixes': TENANT,
+                 'static_pools': None,
+                 'protected_prefixes': '10.0.0.0/8, fc00::/7'}}
+    lines = []
+    for group, defaults in values.items():
+        lines.append('[%s]' % group)
+        for name, value in defaults.items():
+            value = options.pop(name, value)
+            if value is not None:
+                lines.append('%s = %s' % (name, value))
+    assert not options, options
+    return '\n'.join(lines) + '\n'
+
+
+def with_subnet(snap, network):
+    """Give the first router one more tenant subnet."""
+    first, *others = snap.routers
+    port = model.RouterPort('lrp-new', (network,))
+    return dataclasses.replace(snap, routers=(
+        dataclasses.replace(first, ports=first.ports + (port,)), *others))
+
+
+def wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+class FakeNb:
+
+    def __init__(self, snap=None, synced_value=True):
+        self.snap = nb_fixture.real_shape() if snap is None else snap
+        self.synced_value = synced_value
+        self.started = self.stopped = 0
+
+    def start(self):
+        self.started += 1
+
+    def stop(self):
+        self.stopped += 1
+
+    def synced(self):
+        return self.synced_value
+
+    def snapshot(self):
+        if not self.synced_value:
+            raise RuntimeError('not synchronised')
+        return self.snap
+
+
+class AgentTestCase(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        # Keep the output clean; assertLogs still sees everything.
+        root = logging.getLogger()
+        handlers, level = root.handlers[:], root.level
+        root.handlers[:] = [logging.NullHandler()]
+
+        def restore():
+            root.handlers[:] = handlers
+            root.setLevel(level)
+        self.addCleanup(restore)
+
+        tmp = tempfile.TemporaryDirectory(dir='/var/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.path = os.path.join(self.dir, 'test.conf')
+        self.state_file = os.path.join(self.dir, 'state.json')
+        self.t = 1000
+        self.nb = FakeNb()
+        self.k = fakes.FakeKernel()
+        self.f = fakes.FakeFrr()
+
+    def _configure(self, **options):
+        options.setdefault('state_file', self.state_file)
+        with open(self.path, 'w') as f:
+            f.write(config_text(**options))
+
+    def _agent(self, **options):
+        self._configure(**options)
+        conf = test_config.make_conf(['--config-file', self.path])
+        return agent.Agent(conf, nb=self.nb, kernel=self.k, frr=self.f,
+                           now=lambda: self.t)
+
+    def _writes(self):
+        return self.k.writes + self.f.writes
+
+    def _clear_writes(self):
+        self.k.writes.clear()
+        self.f.writes.clear()
+
+    def _converged(self, **options):
+        """Return an agent that has added everything itself."""
+        a = self._agent(**options)
+        report = a.reconcile_once()
+        self.assertEqual([], report.errors + report.conflicts)
+        self._assert_complete()
+        self._clear_writes()
+        return a
+
+    def _assert_complete(self):
+        self.assertEqual(D.addresses, self.k.all_addresses)
+        self.assertEqual(D.routes, self.k.all_routes)
+        self.assertEqual(D.networks, self.f.all_networks)
+
+    def _start(self, a):
+        """Run the loop in a thread that ends with the test."""
+        thread = threading.Thread(target=a.run)
+
+        def finish():
+            a.stop()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.addCleanup(finish)
+        thread.start()
+        return thread
+
+    def _record_runs(self, a):
+        """Return a list that gets the frr_only argument of every run."""
+        runs = []
+        real = a.reconciler.run
+
+        def run(*args, **kwargs):
+            report = real(*args, **kwargs)
+            runs.append(kwargs['frr_only'])
+            return report
+        a.reconciler.run = run
+        return runs
+
+
+class TestReconcileOnce(AgentTestCase):
+
+    def test_reconcile_once_enforce_converges(self):
+        report = self._agent().reconcile_once()
+        self.assertEqual(3, len(self.k.all_addresses))
+        self.assertEqual(2, len(self.k.all_routes))
+        self._assert_complete()
+        self.assertEqual([], report.errors)
+        self.assertTrue(report.enforce)
+
+    def test_observe_is_default_and_writes_nothing(self):
+        report = self._agent(mode=None).reconcile_once()
+        self.assertFalse(report.enforce)
+        self.assertEqual(8, len(report.would_add))
+        self.assertEqual([], self._writes())
+
+    def test_static_pool_device_is_managed(self):
+        report = self._agent(
+            static_pools='192.0.2.1/24:br-static').reconcile_once()
+        self.assertEqual([], report.errors)
+        self.assertIn(model.Address('br-static', '192.0.2.1/24'),
+                      self.k.all_addresses)
+
+    def test_frr_only_leaves_the_kernel_alone(self):
+        a = self._converged()
+        self.k.wipe()
+        self.f.all_networks.clear()
+        a.reconcile_once(frr_only=True)
+        self.assertEqual([], self.k.writes)
+        self.assertEqual(D.networks, self.f.all_networks)
+
+    def test_nb_never_synced_does_nothing(self):
+        self._converged()
+        self.nb.synced_value = False
+        self.nb.snap = EMPTY
+        report = self._agent().reconcile_once()
+        self.assertFalse(report.nb_synced)
+        self.assertIsNone(report.desired)
+        self.assertEqual([], self._writes())
+
+    def test_restart_while_nb_down_only_restores_owned(self):
+        # One address was there before the agent, so it is not owned.
+        foreign, lost, *_ = sorted(D.addresses, key=repr)
+        self.k.all_addresses.add(foreign)
+        self._converged()
+        self.nb.synced_value = False
+        self.k.all_addresses -= {foreign, lost}
+        a = self._agent()
+        self.t += 3600
+        a.reconcile_once()
+        self.t += 3600
+        a.reconcile_once()
+        self.assertEqual([('add_address', lost)], self._writes())
+
+    def test_nb_lost_keeps_last_desired_and_never_deletes(self):
+        a = self._converged()
+        self.nb.synced_value = False
+        self.nb.snap = EMPTY
+        self.t += 3600
+        report = a.reconcile_once()
+        self.assertFalse(report.nb_synced)
+        self.assertIsNotNone(report.desired)
+        self.assertEqual([], self._writes())
+
+        lost = min(self.k.all_addresses, key=repr)
+        self.k.all_addresses.discard(lost)
+        a.reconcile_once()
+        self.assertEqual([('add_address', lost)], self._writes())
+        self._assert_complete()
+
+    def test_nb_lost_between_synced_and_snapshot(self):
+        a = self._converged()
+        self.nb.snapshot = mock.Mock(side_effect=RuntimeError('lost'))
+        report = a.reconcile_once()
+        self.assertFalse(report.nb_synced)
+        self.assertIsNotNone(report.desired)
+
+    def test_nb_back_with_empty_data_still_honours_hold_and_bulk(self):
+        a = self._converged()
+        self.nb.synced_value = False
+        a.reconcile_once()
+        self.nb.synced_value = True
+        self.nb.snap = EMPTY
+        self.assertEqual(8, len(a.reconcile_once().held))
+        self.t += 31
+        self.assertEqual(8, len(a.reconcile_once().refused))
+        self.assertEqual([], self._writes())
+        self._assert_complete()
+
+    def test_restart_writes_nothing(self):
+        self._converged()
+        report = self._agent().reconcile_once()
+        self.assertTrue(report.nb_synced)
+        self.assertEqual([], self._writes())
+
+    def test_guard_gap_follows_intervals(self):
+        for options, expected in (
+                ({}, reconciler.GUARD_GAP),
+                ({'reconcile_interval': 300}, 900),
+                ({'frr_reconcile_interval': 400}, 1200)):
+            with self.subTest(options=options):
+                a = self._agent(**options)
+                with mock.patch.object(a.reconciler, 'run') as run:
+                    a.reconcile_once()
+                self.assertEqual(expected, run.call_args.kwargs['guard_gap'])
+
+    def test_delete_timers_survive_a_long_interval(self):
+        a = self._converged(reconcile_interval=300)
+        gone = 'r2'
+        self.nb.snap = dataclasses.replace(self.nb.snap, routers=tuple(
+            r for r in self.nb.snap.routers if r.name != gone))
+        self.assertEqual(1, len(a.reconcile_once().held))
+        self.t += 300
+        self.assertEqual(1, len(a.reconcile_once().deleted))
+
+    def test_reconciles_do_not_overlap(self):
+        a = self._agent()
+        inside = threading.Event()
+        proceed = threading.Event()
+        runs = []
+
+        def run(*args, **kwargs):
+            runs.append(threading.current_thread())
+            inside.set()
+            proceed.wait(5)
+        a.reconciler.run = run
+        threads = [threading.Thread(target=a.reconcile_once)
+                   for _ in range(2)]
+        for thread in threads:
+            thread.start()
+            self.addCleanup(thread.join, 5)
+        self.addCleanup(proceed.set)
+        self.assertTrue(inside.wait(5))
+        time.sleep(0.05)
+        self.assertEqual(1, len(runs))
+        proceed.set()
+        self.assertTrue(wait_for(lambda: len(runs) == 2))
+
+
+class TestReload(AgentTestCase):
+
+    def test_reload_picks_up_new_tenant_prefix(self):
+        self.nb.snap = with_subnet(self.nb.snap, '2001:db8:5:1::1/64')
+        a = self._converged()
+        self._configure(tenant_prefixes='%s, %s' % (TENANT, NEW_TENANT))
+        a.reload()
+        self.assertEqual({NEW_SUBNET}, {route.dst for route in
+                                        self.k.all_routes - D.routes})
+        self.assertEqual(['add_route'], [name for name, _ in self._writes()])
+
+    def test_reload_keeps_state_and_reconciler(self):
+        a = self._converged()
+        before = a.reconciler, a.reconciler.state
+        self._configure(mode='observe')
+        a.reload()
+        self.assertEqual(before, (a.reconciler, a.reconciler.state))
+        self.assertEqual([], self._writes())
+
+    def test_reload_with_bad_config_keeps_old_settings(self):
+        a = self._converged()
+        before = a.reconcile_once()
+        self._configure(tenant_prefixes='garbage')
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
+            a.reload()
+        self.assertIn('garbage', logs.output[0])
+        self.assertEqual(before, a.reconcile_once())
+        self.assertEqual([], self._writes())
+
+    def test_reload_is_all_or_nothing(self):
+        a = self._agent(mode='observe')
+        before = a.options
+        new = {'mode': 'enforce', 'reconcile_interval': 7,
+               'frr_reconcile_interval': 3, 'removal_hold_time': 1}
+        for bad in ({'tenant_prefixes': 'garbage'},
+                    {'reconcile_interval': 0},
+                    {'mode': 'delete-everything'},
+                    # Nothing left to manage: the agent would not start.
+                    {'network_device_mappings': None}):
+            with self.subTest(bad=bad):
+                self._configure(**{**new, **bad})
+                with self.assertLogs('ovn_evpn_edge.agent', 'ERROR'):
+                    a.reload()
+                self.assertEqual(before, a.options)
+                self.assertFalse(a.reconcile_once().enforce)
+        with self.subTest('no file'):
+            os.unlink(self.path)
+            with self.assertLogs('ovn_evpn_edge.agent', 'ERROR'):
+                a.reload()
+            self.assertEqual(before, a.options)
+        self.assertEqual([], self._writes())
+
+        # A good file is still accepted afterwards.
+        self._configure(**new)
+        a.reload()
+        self.assertEqual(
+            (True, 7, 3, 1),
+            (a.options.enforce, a.options.reconcile_interval,
+             a.options.frr_reconcile_interval, a.options.hold_time))
+        self._assert_complete()
+
+    def test_reload_switches_observe_to_enforce(self):
+        a = self._agent(mode='observe')
+        a.reconcile_once()
+        self.assertEqual([], self._writes())
+        self._configure(mode='enforce')
+        a.reload()
+        self._assert_complete()
+
+    def test_reload_ignores_immutable_options_with_warning(self):
+        a = self._converged()
+        other = os.path.join(self.dir, 'other.json')
+        self._configure(state_file=other)
+        with self.assertLogs(level='WARNING') as logs:
+            a.reload()
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn('state_file', logs.output[0])
+        self.assertEqual(self.state_file, a.reconciler.state.path)
+        self.assertFalse(os.path.exists(other))
+        self.assertEqual([], self._writes())
+
+    def test_reload_applies_to_the_last_known_nb_data(self):
+        # A prefix protected while the NB is away must not be restored.
+        a = self._converged()
+        self.nb.synced_value = False
+        self._configure(tenant_prefixes='2001:db8:ffff::/48')
+        a.reload()
+        self.k.wipe()
+        a.reconcile_once()
+        self.assertEqual(D.addresses, self.k.all_addresses)
+        self.assertEqual(set(), self.k.all_routes)
+
+
+class TestLoop(AgentTestCase):
+
+    def test_stop_writes_nothing(self):
+        a = self._agent()
+        thread = self._start(a)
+        self.assertTrue(wait_for(lambda: len(self._writes()) == 8))
+        # Something to do, but nobody may do it any more.
+        self.k.all_addresses.clear()
+        before = self._writes()
+        started = time.monotonic()
+        a.stop()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(before, self._writes())
+        self.assertEqual((1, 1), (self.nb.started, self.nb.stopped))
+
+    def test_stop_drops_a_requested_reload(self):
+        a = self._agent(mode='observe')
+        self._configure(mode='enforce')
+        a.request_reload()
+        a.stop()
+        a.run()
+        self.assertEqual([], self._writes())
+
+    def test_stop_during_a_reload_prevents_its_reconcile(self):
+        a = self._agent(mode='observe')
+        self._configure(mode='enforce')
+        a.stop()
+        a.reload()
+        self.assertEqual([], self._writes())
+
+    def test_stop_while_connecting(self):
+        self._configure()
+        conf = test_config.make_conf(['--config-file', self.path])
+        # The real client, with nothing listening on port 1.
+        a = agent.Agent(conf, kernel=self.k, frr=self.f)
+        runs = self._record_runs(a)
+        thread = self._start(a)
+        self.assertTrue(wait_for(lambda: runs))
+        a.stop()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('nb-client',
+                         [t.name for t in threading.enumerate()])
+
+    def test_notify_is_debounced(self):
+        a = self._agent()
+        runs = self._record_runs(a)
+        with mock.patch.object(agent, 'DEBOUNCE', 0.05):
+            self._start(a)
+            self.assertTrue(wait_for(lambda: runs))
+            runs.clear()
+            for _ in range(20):
+                a.notify()
+                time.sleep(0.0005)
+            self.assertEqual([], runs)
+            time.sleep(0.3)
+            self.assertEqual([False], runs)
+
+    def test_continuous_changes_do_not_starve_the_loop(self):
+        a = self._agent()
+        runs = self._record_runs(a)
+        with mock.patch.object(agent, 'DEBOUNCE', 0.05):
+            self._start(a)
+            self.assertTrue(wait_for(lambda: runs))
+            runs.clear()
+
+            def notified():
+                a.notify()
+                return len(runs) >= 3
+            self.assertTrue(wait_for(notified))
+
+    def test_periodic_full_and_frr_reconcile(self):
+        a = self._agent()
+        a.options = dataclasses.replace(
+            a.options, reconcile_interval=0.1, frr_reconcile_interval=0.03)
+        runs = self._record_runs(a)
+        self._start(a)
+        self.assertTrue(wait_for(lambda: runs.count(False) >= 3 and
+                                 runs.count(True) >= 3))
+        self.assertFalse(runs[0])
+
+    def test_unexpected_exception_does_not_kill_loop(self):
+        a = self._agent()
+        a.options = dataclasses.replace(a.options, reconcile_interval=0.05)
+        before = a.reconciler, a.reconciler.state
+        real = self.k.addresses
+        a.reconciler._list['addresses'] = mock.Mock(
+            side_effect=[RuntimeError('boom'), *[real(DEVICE)] * 1000])
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
+            self._start(a)
+            self.assertTrue(wait_for(lambda: len(self._writes()) >= 8))
+        self.assertIn('Traceback', logs.output[0])
+        self.assertIn('boom', logs.output[0])
+        self.assertEqual(before, (a.reconciler, a.reconciler.state))
+
+    def test_sighup_sets_flag_and_loop_reloads(self):
+        a = self._agent(mode='observe')
+        with mock.patch.object(signal, 'signal') as install:
+            main.install_signal_handlers(a)
+        handlers = {call.args[0]: call.args[1]
+                    for call in install.call_args_list}
+        self.assertEqual({signal.SIGHUP, signal.SIGTERM, signal.SIGINT},
+                         set(handlers))
+        threads = []
+        real = a.reload
+
+        def reload():
+            threads.append(threading.current_thread())
+            real()
+        a.reload = reload
+
+        self._configure(mode='enforce')
+        handlers[signal.SIGHUP](signal.SIGHUP, None)
+        self.assertEqual([], threads)
+        thread = self._start(a)
+        self.assertTrue(wait_for(lambda: len(self._writes()) == 8))
+        # Also when the loop is already waiting.
+        handlers[signal.SIGHUP](signal.SIGHUP, None)
+        self.assertTrue(wait_for(lambda: len(threads) == 2))
+        self.assertEqual({thread}, set(threads))
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+
+class TestOptions(AgentTestCase):
+
+    def test_devices(self):
+        a = self._agent(static_pools='192.0.2.1/24:br-static')
+        self.assertEqual({DEVICE, 'br-static'}, a.options.devices)
+        self.assertIn(ipaddress.ip_network('10.0.0.0/8'),
+                      a.options.settings.protected_prefixes)
