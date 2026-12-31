@@ -150,10 +150,12 @@ def _overlapping(network, prefixes):
 def _accept_pools(gateways, settings, problems):
     """Turn the gateways seen per (device, pool) into addresses.
 
-    :returns: the addresses and the pools they belong to.
+    :returns: the addresses, the pools they belong to, and the (device, pool)
+              pairs that were rejected.
     """
     addresses = set()
     pools = set()
+    accepted = set()
     for (device, pool), found in gateways.items():
         if len(found) > 1:
             problems.add('pool %s on %s: conflicting gateway addresses %s'
@@ -171,7 +173,8 @@ def _accept_pools(gateways, settings, problems):
             addresses.add(Address(device, '%s/%d' % (gateway.compressed,
                                                      pool.prefixlen)))
             pools.add(pool.compressed)
-    return addresses, pools
+            accepted.add((device, pool))
+    return addresses, pools, set(gateways) - accepted
 
 
 def _accept_claims(claims, settings, pools, problems):
@@ -208,10 +211,11 @@ def _accept_claims(claims, settings, pools, problems):
     return set(candidates) - contested, contested
 
 
-def _build_routes(claims, next_hops, problems):
+def _build_routes(claims, next_hops, rejected, problems):
     """Turn claims into routes through the claiming routers.
 
-    :param next_hops: maps a router index to an (address, device) pair.
+    :param next_hops: maps a router index to an (address, device, pool) tuple.
+    :param rejected: the (device, pool) pairs that no next hop may be in.
     """
     routes = set()
     for index, name, network in claims:
@@ -219,7 +223,12 @@ def _build_routes(claims, next_hops, problems):
             problems.add('router %s: no usable external IPv6 address for '
                          'tenant network %s' % (name, network))
             continue
-        address, device = next_hops[index]
+        address, device, pool = next_hops[index]
+        if (device, pool) in rejected:
+            problems.add('router %s: no route for tenant network %s, the next '
+                         'hop %s is in the rejected pool %s'
+                         % (name, network, address, pool))
+            continue
         routes.add(Route(network.compressed, address.compressed, device))
     return frozenset(routes)
 
@@ -234,7 +243,7 @@ def compute_desired(snap, settings):
     gateways = collections.defaultdict(set)  # (device, pool) -> addresses
     pools = set()  # every pool seen, also the ones without a usable gateway
     claims = set()  # (router index, router name, tenant network)
-    next_hops = {}  # router index -> (IPv6 address, device)
+    next_hops = {}  # router index -> (IPv6 address, device, pool)
 
     for index, router in enumerate(sorted(snap.routers,
                                           key=lambda r: r.name)):
@@ -259,7 +268,7 @@ def compute_desired(snap, settings):
                         gateways[device, iface.network].add(gateway)
                 if (iface.version == 6 and not _overlapping(
                         iface.network, settings.protected_prefixes)):
-                    usable.append((iface.ip, device))
+                    usable.append((iface.ip, device, iface.network))
         if usable:
             next_hops[index] = min(usable)
 
@@ -272,11 +281,17 @@ def compute_desired(snap, settings):
         pools.add(iface.network)
         gateways[static.device, iface.network].add(iface.ip)
 
-    addresses, announced = _accept_pools(gateways, settings, problems)
+    addresses, announced, rejected = _accept_pools(gateways, settings,
+                                                   problems)
+    # Also the pools without a gateway, which are not looked at there.
+    rejected.update((device, pool) for _, device, pool in next_hops.values()
+                    if settings.pool_prefixes and
+                    not _within(pool, settings.pool_prefixes))
 
     accepted, contested = _accept_claims(claims, settings, pools, problems)
-    routes = _build_routes(accepted, next_hops, problems)
-    contested_routes = _build_routes(contested, next_hops, problems)
+    routes = _build_routes(accepted, next_hops, rejected, problems)
+    contested_routes = _build_routes(contested, next_hops, rejected,
+                                     problems)
 
     return Desired(frozenset(addresses), routes, frozenset(announced),
                    tuple(sorted(problems)), contested_routes)

@@ -172,6 +172,28 @@ class TestComputeDesired(unittest.TestCase):
         d = compute(conf=settings(pool_prefixes=networks(N4)))
         self.assertEqual({A4}, d.addresses)
         self.assertEqual({N4}, d.networks)
+        # Its next hops cannot be reached, so there are no routes either.
+        self.assertEqual(frozenset(), d.routes)
+        for route in (R1, R2):
+            self.assertTrue(any(route.dst in p and N6 in p
+                                for p in d.problems), d.problems)
+
+    def test_no_route_through_a_pool_outside_pool_prefixes(self):
+        # Not even if no router has a gateway in the pool.
+        snap = nb_fixture.real_shape()
+        for router in snap.routers:
+            snap = edit_router(snap, router.name, static_routes=())
+        self.assertEqual({R1, R2}, compute(snap).routes)
+        d = compute(snap, settings(pool_prefixes=networks(N4)))
+        self.assertEqual(frozenset(), d.routes)
+        self.assertEqual(2, len(d.problems))
+
+    def test_no_contested_route_through_a_rejected_pool(self):
+        snap = edit_port(nb_fixture.real_shape(), 'lrp-r3-int0',
+                         '2001:db8:ef28:2a00:2:2:1:1/113')
+        self.assertEqual(2, len(compute(snap).contested))
+        d = compute(snap, settings(pool_prefixes=networks(N4)))
+        self.assertEqual(frozenset(), d.contested)
 
     def test_pool_overlapping_protected_rejected(self):
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r7-ext',
@@ -219,9 +241,11 @@ class TestComputeDesired(unittest.TestCase):
         d = compute(snap)
         self.assertEqual({A4, A4B}, d.addresses)
         self.assertEqual({N4, N4B}, d.networks)
-        self.assertEqual({R1, R2}, d.routes)
-        self.assertEqual(1, len(d.problems))
-        self.assertIn(N6, d.problems[0])
+        self.assertEqual(frozenset(), d.routes)
+        # The pool itself and the two routes through it.
+        self.assertEqual(3, len(d.problems))
+        for problem in d.problems:
+            self.assertIn(N6, problem)
 
     def test_malformed_rows_are_skipped_not_fatal(self):
         snap = nb_fixture.real_shape()
