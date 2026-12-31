@@ -61,6 +61,8 @@ NB 里对应的数据(已在 the cluster 核对):
 - NB 断连、重连重同步、数据暂时为空时,把现有配置撤掉。
 - 租户通过创建子网让网关把别人的网段或底层网段的流量引到自己的路由器。
 - agent 触碰上联口、loopback、BGP 邻居、EVPN 配置。
+- agent 停止、重启、升级、崩溃或改配置时,网关上的地址、路由、BGP 宣告
+  发生任何变化(agent 不在转发路径上,它不运行时网关照常转发)。
 
 ## 4. 约束
 
@@ -196,6 +198,11 @@ IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
 - 网关上用 Python 虚拟环境安装,systemd 单元以 root 运行,能力只留
   `CAP_NET_ADMIN`,并加入 `frrvty` 组以调用 `vtysh`。
 - 配置文件、systemd 单元、证书位置登记在 gitans 的网关主机目录下。
+- 停止和重启:agent 退出时不撤任何东西;启动后要等 NB 首次同步完成、算出
+  应有状态,才开始比较,此时现有对象都已存在,不会写入。所以重启 agent
+  不中断出口流量。
+- 改配置不需要重启:`systemctl reload`(SIGHUP)重新读取配置文件并立即
+  核对一次。
 - 状态:`ovn-evpn-edge status` 打印应有状态、实际状态、差异、上次核对时间;
   同样内容写入状态文件。日志进 journald。
 
@@ -229,7 +236,7 @@ pyroute2、oslo.config、oslo.log、tenacity。
 - `model.py`:用从 the cluster NB 导出的真实形态数据做固定样例(7 台路由器、
   双栈、IPv4 租户子网不加路由、`static_pools`、重叠网段、落入保护范围)。
 - `reconciler.py`:假的内核和 FRR 后端,覆盖先加后删、只删自己的、三种删除
-  保护、observe 模式零写入。
+  保护、observe 模式零写入、进程重启前后内核和 FRR 零变化、SIGHUP 重读配置。
 - `kernel.py`、`frr.py`:在网络命名空间里做功能测试(需要 root),沿用原仓库
   功能测试的做法。
 - 每个新测试先在没有对应实现的代码上看它失败。
