@@ -103,6 +103,8 @@ class Desired:
 def _parse_interfaces(port, problems):
     """Return the networks of a router port, without link-local ones."""
     interfaces = []
+    if not port.networks:
+        problems.add('router port %s: no networks' % port.name)
     for value in port.networks:
         try:
             iface = ipaddress.ip_interface(value)

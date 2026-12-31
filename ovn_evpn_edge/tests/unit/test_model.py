@@ -218,7 +218,8 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual({R2}, d.routes)
         self.assertEqual({N4, N4B, N6}, d.networks)
-        for bad in ('garbage', 'discard', '172.16.5.1/99'):
+        for bad in ('garbage', 'discard', '172.16.5.1/99',
+                    'lrp-r3-ext: no networks'):
             self.assertTrue(any(bad in p for p in d.problems), bad)
 
     def test_address_spellings_are_normalised(self):
