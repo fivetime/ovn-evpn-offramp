@@ -39,12 +39,31 @@ A4 = model.Address(DEVICE, '100.64.0.1/15')
 A6 = model.Address(DEVICE, nb_fixture.V6GW + '/96')
 R1, R2 = sorted(D.routes, key=repr)
 OTHER_VIA = '2001:db8:ef28:2a00:2:1:0:9999'
+R3_VIA = '2001:db8:ef28:2a00:2:1:0:1300'
+# All of the tenant prefix.
+COVERING = '2001:db8:ef28:2a00:2:2::/96'
 
 
 def today():
     """The gateway as it is configured by hand."""
     return (fakes.FakeKernel(D.addresses, D.routes),
             fakes.FakeFrr({N4, N4B, AGGREGATE}))
+
+
+def claimed(network, *, victim=True):
+    """Compute the desired state with a tenant network of r3 added.
+
+    :param victim: whether r1 still has the network that R1 leads to.
+    """
+    ports = {'lrp-r3-int0': (network,)}
+    if not victim:
+        ports['lrp-r1-int1'] = ('192.168.77.1/24',)
+    snap = nb_fixture.real_shape()
+    snap = dataclasses.replace(snap, routers=tuple(
+        dataclasses.replace(r, ports=tuple(
+            dataclasses.replace(p, networks=ports.get(p.name, p.networks))
+            for p in r.ports)) for r in snap.routers))
+    return model.compute_desired(snap, nb_fixture.settings())
 
 
 def without(desired, *objects):
@@ -435,6 +454,103 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(D.addresses, self.st.addresses)
         self.assertEqual(D.routes, self.st.routes)
         self._assert_mentions(repr(A4), report.problems)
+
+    # Networks claimed by more than one router
+
+    def test_owned_routes_survive_a_covering_claim(self):
+        self._converge()
+        desired = claimed(COVERING)
+        self.assertEqual(frozenset(), desired.routes)
+        for t in range(0, 1801, 60):
+            report = self._run(desired, at=t)
+            self.assertEqual([], self._writes() + report.held +
+                             report.refused + report.deleted)
+            self.assertEqual({}, self.st.missing_since)
+            self.assertIsNone(self.st.bulk_since)
+            self.assertEqual(2, len(report.contested))
+            self._assert_mentions(repr(R1), report.contested)
+            self._assert_mentions(repr(R2), report.contested)
+            self._assert_mentions('r1 and r3', report.problems)
+            self._assert_mentions('r2 and r3', report.problems)
+        self.assertEqual({R1, R2}, self.k.all_routes)
+        self.assertEqual({R1, R2}, self.st.routes)
+
+        # The claim is gone: as if nothing had happened.
+        report = self._run(D, at=1860)
+        self.assertEqual([], self._writes() + report.contested)
+
+    def test_contest_clears_a_running_hold(self):
+        self._converge()
+        self._run(without(D, R1), at=0)
+        self._run(claimed(R1.dst), at=20)
+        self.assertEqual({}, self.st.missing_since)
+        report = self._run(without(D, R1), at=40)
+        self.assertEqual([], self._writes())
+        self._assert_mentions(repr(R1), report.held)
+
+    def test_last_claimant_gets_the_route(self):
+        self._converge()
+        network = '2001:db8:ef28:2a00:2:2:1:0/113'
+        new = model.Route(network, R3_VIA, DEVICE)
+        self._run(claimed(network), at=0)
+        alone = claimed(network, victim=False)
+        self.assertEqual({new, R2}, alone.routes)
+        report = self._run(alone, at=60)
+        self.assertEqual([('add_route', new)], self._writes())
+        self.assertEqual([], report.contested)
+        self._assert_mentions(repr(R1), report.held)
+        self._run(alone, at=91)
+        self.assertEqual([('add_route', new), ('del_route', R1)],
+                         self._writes())
+        self.assertEqual({new, R2}, self.st.routes)
+
+    def test_same_network_claimed_changes_no_next_hop(self):
+        self._converge()
+        for network in (R1.dst, COVERING):
+            for t in (0, 31, 1000):
+                self._run(claimed(network), at=t)
+        # Contested, but no longer with the next hop that is installed.
+        moved = dataclasses.replace(D, routes=frozenset({R2}), contested={
+            dataclasses.replace(R1, via=via)
+            for via in (OTHER_VIA, R3_VIA)})
+        for t in (2000, 2031):
+            report = self._run(moved, at=t)
+            self.assertEqual(1, len(report.contested))
+            self._assert_mentions(repr(R1), report.contested)
+        self.assertEqual([], self._writes())
+        # With the incumbent gone, the other one takes over.
+        self._run(claimed(R1.dst, victim=False), at=2060)
+        self.assertEqual(
+            [('replace_route', dataclasses.replace(R1, via=R3_VIA))],
+            self._writes())
+
+    def test_contested_route_that_is_not_owned_is_never_added(self):
+        for t in (0, 31, 1000):
+            report = self._run(claimed(R1.dst), at=t)
+            self.assertEqual([], report.contested)
+        self.assertEqual({R2}, self.k.all_routes)
+        self.assertEqual({R2}, self.st.routes)
+
+    def test_owned_contested_route_is_restored(self):
+        self._converge()
+        self.k.wipe()
+        self._run(claimed(COVERING))
+        self.assertEqual({R1, R2}, self.k.all_routes)
+
+    def test_contested_route_does_not_stop_other_deletes(self):
+        self._converge()
+        desired = without(claimed(R1.dst), N4)
+        self._run(desired, at=0)
+        self.assertEqual([N4], self._run(desired, at=31).deleted)
+        self.assertEqual({R1, R2}, self.k.all_routes)
+
+    def test_observe_reports_contested_without_writes(self):
+        self._converge()
+        for t in (0, 31):
+            report = self._run(claimed(COVERING), at=t, enforce=False)
+            self.assertEqual(2, len(report.contested))
+            self.assertEqual([], report.would_delete + report.would_add)
+        self.assertEqual([], self._writes())
 
     # Failures
 

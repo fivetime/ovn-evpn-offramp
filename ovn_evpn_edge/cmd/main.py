@@ -30,7 +30,7 @@ _COMMAND = cfg.StrOpt('command', positional=True, required=False,
                            'instead of running it.')
 
 _LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
-          'conflicts', 'errors', 'problems')
+          'contested', 'conflicts', 'errors', 'problems')
 _KINDS = ('addresses', 'routes', 'networks')
 
 

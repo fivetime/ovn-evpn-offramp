@@ -20,6 +20,9 @@ the agent is ever deleted, and only if all of these agree:
   for BULK_PERSIST seconds;
 * what replaces it, if anything does, is installed.
 
+A route the agent has added also stays, unchanged, while several routers claim
+its destination: a tenant could otherwise take away the route of another one.
+
 Only time in which the guards were evaluated counts for the two timers: after
 a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
 they start over.
@@ -53,6 +56,7 @@ _BACKEND_ERRORS = (kernel_module.KernelError, frr_module.FrrError)
 _LOGGED = {'added': logging.INFO, 'deleted': logging.INFO,
            'would_add': logging.INFO, 'would_delete': logging.INFO,
            'held': logging.INFO, 'refused': logging.ERROR,
+           'contested': logging.WARNING,
            'conflicts': logging.WARNING, 'errors': logging.ERROR,
            'problems': logging.WARNING}
 
@@ -64,7 +68,8 @@ class Report:
     Every list holds sorted, human-readable strings. ``desired`` and
     ``actual`` map 'addresses', 'routes' and 'networks' to such lists;
     ``actual`` is what was there before the run changed anything, without the
-    parts that were not or could not be listed.
+    parts that were not or could not be listed. ``contested`` has the routes
+    of the agent that only stay because several routers claim the destination.
     """
 
     time: float
@@ -76,6 +81,7 @@ class Report:
     would_delete: list[str] = dataclasses.field(default_factory=list)
     held: list[str] = dataclasses.field(default_factory=list)
     refused: list[str] = dataclasses.field(default_factory=list)
+    contested: list[str] = dataclasses.field(default_factory=list)
     conflicts: list[str] = dataclasses.field(default_factory=list)
     errors: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)
@@ -200,6 +206,10 @@ class Reconciler:
             if objects is not None:
                 report.actual[kind] = _texts(objects)
         wanted = self._wanted(desired, actual)
+        for route in self._contested(desired):
+            wanted['routes'].add(route)
+            report.contested.append('%s: kept as it is, more than one router '
+                                    'claims the destination' % _text(route))
         self._report_unconfigured(wanted, devices, report)
 
         failed = self._add_missing(wanted, actual, enforce, report)
@@ -270,6 +280,17 @@ class Reconciler:
         wanted['networks'] = {network for network in wanted['networks']
                               if not _covered(network, foreign)}
         return wanted
+
+    def _contested(self, desired):
+        """Return the routes we own that lead to a contested destination.
+
+        Whatever their next hop is: who came first keeps the traffic.
+        """
+        if desired is None:
+            return set()
+        destinations = {route.dst for route in desired.contested}
+        return {route for route in self.state.routes - desired.routes
+                if route.dst in destinations}
 
     def _report_unconfigured(self, wanted, devices, report):
         for kind in _KINDS:

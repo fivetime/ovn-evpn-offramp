@@ -91,13 +91,17 @@ class Desired:
     """What the gateway should have.
 
     ``networks`` are the address pools to announce over BGP; ``problems``
-    describes what was left out because it is wrong or unsafe.
+    describes what was left out because it is wrong or unsafe. ``contested``
+    holds the routes that would be in ``routes`` if no other router claimed
+    an overlapping network: they are not to be added, but a claim of somebody
+    else is no reason to remove one either.
     """
 
     addresses: frozenset[Address]
     routes: frozenset[Route]
     networks: frozenset[str]
     problems: tuple[str, ...]
+    contested: frozenset[Route] = frozenset()
 
 
 def _parse_interfaces(port, problems):
@@ -174,7 +178,8 @@ def _accept_claims(claims, settings, pools, problems):
     """Filter the tenant networks claimed by the routers.
 
     :param claims: (router index, router name, network) tuples.
-    :returns: the set of router indexes and networks that may be routed.
+    :returns: the set of claims that may be routed, and the set of those that
+              could be if they did not overlap a claim of another router.
     """
     candidates = []
     for claim in claims:
@@ -193,14 +198,30 @@ def _accept_claims(claims, settings, pools, problems):
         else:
             candidates.append(claim)
 
-    rejected = set()
+    contested = set()
     for first, second in itertools.combinations(sorted(candidates), 2):
         if first[0] != second[0] and first[2].overlaps(second[2]):
             problems.add('routers %s and %s claim overlapping tenant '
                          'networks %s and %s'
                          % (first[1], second[1], first[2], second[2]))
-            rejected.update((first, second))
-    return set(candidates) - rejected
+            contested.update((first, second))
+    return set(candidates) - contested, contested
+
+
+def _build_routes(claims, next_hops, problems):
+    """Turn claims into routes through the claiming routers.
+
+    :param next_hops: maps a router index to an (address, device) pair.
+    """
+    routes = set()
+    for index, name, network in claims:
+        if index not in next_hops:
+            problems.add('router %s: no usable external IPv6 address for '
+                         'tenant network %s' % (name, network))
+            continue
+        address, device = next_hops[index]
+        routes.add(Route(network.compressed, address.compressed, device))
+    return frozenset(routes)
 
 
 def compute_desired(snap, settings):
@@ -253,15 +274,9 @@ def compute_desired(snap, settings):
 
     addresses, announced = _accept_pools(gateways, settings, problems)
 
-    routes = set()
-    for index, name, network in _accept_claims(claims, settings, pools,
-                                               problems):
-        if index not in next_hops:
-            problems.add('router %s: no usable external IPv6 address for '
-                         'tenant network %s' % (name, network))
-            continue
-        address, device = next_hops[index]
-        routes.add(Route(network.compressed, address.compressed, device))
+    accepted, contested = _accept_claims(claims, settings, pools, problems)
+    routes = _build_routes(accepted, next_hops, problems)
+    contested_routes = _build_routes(contested, next_hops, problems)
 
-    return Desired(frozenset(addresses), frozenset(routes),
-                   frozenset(announced), tuple(sorted(problems)))
+    return Desired(frozenset(addresses), routes, frozenset(announced),
+                   tuple(sorted(problems)), contested_routes)

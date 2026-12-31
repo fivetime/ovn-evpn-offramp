@@ -144,6 +144,21 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual(1, len(d.problems))
         self.assertIn('r1', d.problems[0])
         self.assertIn('r3', d.problems[0])
+        # What each of them would have had, for those who own a route.
+        self.assertEqual(
+            {R1, model.Route('2001:db8:ef28:2a00:2:2:1:0/113',
+                             '2001:db8:ef28:2a00:2:1:0:1300', DEVICE)},
+            d.contested)
+
+    def test_contested_only_holds_usable_routes(self):
+        self.assertEqual(frozenset(), compute().contested)
+        # The other claimant has no next hop, but is in the way all the same.
+        snap = edit_port(nb_fixture.real_shape(), 'lrp-r3-int0',
+                         '2001:db8:ef28:2a00:2:2:1:1/113')
+        snap = edit_port(snap, 'lrp-r3-ext', '100.64.1.64/15')
+        d = compute(snap)
+        self.assertEqual({R2}, d.routes)
+        self.assertEqual({R1}, d.contested)
 
     def test_pool_outside_pool_prefixes_rejected(self):
         conf = settings(pool_prefixes=networks(N4, N6))
