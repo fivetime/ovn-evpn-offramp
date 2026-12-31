@@ -847,8 +847,9 @@ class TestReconciler(unittest.TestCase):
         def slow(device):
             self.t += 8
             return real(device)
-        with mock.patch.object(self.k, 'addresses', slow):
+        with mock.patch.dict(self.r._list, addresses=slow):
             self._run(without(D, R1), at=0)
+        self.assertEqual(8, self.t)
         self._run(without(D, R1), at=10)
         self.assertEqual({repr(R1): 0}, self.st.missing_since)
         self.assertEqual(10, self.st.guard_checked)
