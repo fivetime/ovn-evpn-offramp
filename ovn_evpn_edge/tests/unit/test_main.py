@@ -18,11 +18,13 @@ import ipaddress
 import os
 import re
 import signal
+import subprocess
 from unittest import mock
 
 from ovn_evpn_edge import agent
 from ovn_evpn_edge.cmd import main
 from ovn_evpn_edge import config
+from ovn_evpn_edge import kernel
 from ovn_evpn_edge.tests.unit import nb_fixture
 from ovn_evpn_edge.tests.unit import test_agent
 from ovn_evpn_edge.tests.unit import test_config
@@ -86,6 +88,28 @@ class TestRun(MainTestCase):
 
     def test_missing_nb_connection_returns_2(self):
         self._assert_refused('ovn_nb_connection', ovn_nb_connection=None)
+
+    def test_ssl_needs_three_readable_files(self):
+        files = {}
+        for name in ('ovn_nb_private_key', 'ovn_nb_certificate',
+                     'ovn_nb_ca_cert'):
+            files[name] = os.path.join(self.dir, name + '.pem')
+            with open(files[name], 'w'):
+                pass
+        # Any of the remotes may need them.
+        ssl = {'ovn_nb_connection': 'tcp:192.0.2.1:6641, ssl:192.0.2.2:6641'}
+        for name in files:
+            for value in (None, os.path.join(self.dir, 'missing'), self.dir):
+                with self.subTest(name=name, value=value):
+                    self._assert_refused(name, **ssl,
+                                         **{**files, name: value})
+        with mock.patch.object(main.agent, 'Agent') as cls:
+            self._configure(**ssl, **files)
+            self.assertEqual((0, '', ''), self._main())
+            cls.assert_called_once()
+            # Without ssl they are not looked at.
+            self._configure(ovn_nb_ca_cert='/missing')
+            self.assertEqual((0, '', ''), self._main())
 
     def _run_until(self, signum):
         self._configure()
@@ -294,11 +318,41 @@ DEVICE_CIDR = nb_fixture.V4GW + '/15'
 class TestSamples(test_agent.AgentTestCase):
 
     def _read(self, path):
-        with open(path) as f:
+        # Not everything is text.
+        with open(path, encoding='utf-8', errors='replace') as f:
             return f.read()
+
+    def _package_files(self):
+        """Return the files to publish; docs/ has site data on purpose."""
+        top = os.path.abspath(os.path.join(ETC, '..'))
+        try:
+            out = subprocess.run(
+                ['git', '-C', top, 'ls-files', '-z'], check=True,
+                capture_output=True, text=True, timeout=10).stdout
+            names = [name for name in out.split('\0')
+                     if name and not name.startswith('docs/')]
+        except (OSError, subprocess.SubprocessError):
+            names = []
+        if names:
+            return [path for name in names
+                    if os.path.isfile(path := os.path.join(top, name))]
+        # Not a checkout, or no git.
+        paths = [os.path.join(top, name) for name in os.listdir(top)]
+        paths = [path for path in paths if os.path.isfile(path)]
+        for name in ('etc', 'ovn_evpn_edge'):
+            for directory, _, names in os.walk(os.path.join(top, name)):
+                paths += [os.path.join(directory, name) for name in names
+                          if not name.endswith('.pyc')]
+        return paths
 
     def test_sample_config_loads_and_has_no_real_addresses(self):
         conf = test_config.make_conf(['--config-file', SAMPLE])
+        # Its TLS files do not exist here.
+        self.assertRaisesRegex(ValueError, 'ovn_nb_private_key',
+                               main.check_config, conf)
+        for name in ('ovn_nb_private_key', 'ovn_nb_certificate',
+                     'ovn_nb_ca_cert'):
+            conf.set_override(name, SAMPLE, 'ovn')
         main.check_config(conf)
         settings = config.load_settings(conf)
         self.assertEqual('observe', conf.mode)
@@ -322,18 +376,29 @@ class TestSamples(test_agent.AgentTestCase):
     def test_no_site_addresses_in_package(self):
         # In two parts each, as this file is looked at too.
         site = re.compile('2400:' '2410|42389' '29166', re.IGNORECASE)
-        top = os.path.abspath(os.path.join(ETC, '..'))
-        paths = [os.path.join(top, name) for name in os.listdir(top)]
-        paths = [path for path in paths if os.path.isfile(path)]
-        for name in ('etc', 'ovn_evpn_edge'):
-            for directory, _, names in os.walk(os.path.join(top, name)):
-                paths += [os.path.join(directory, name) for name in names
-                          if not name.endswith('.pyc')]
-        self.assertIn(os.path.abspath(SAMPLE), paths)
-        self.assertIn(os.path.abspath(nb_fixture.__file__), paths)
-        for path in paths:
+        found = self._package_files()
+        with mock.patch.object(subprocess, 'run', side_effect=OSError):
+            fallback = self._package_files()
+        for paths in (found, fallback):
+            self.assertIn(os.path.abspath(SAMPLE), paths)
+            self.assertIn(os.path.abspath(nb_fixture.__file__), paths)
+        for path in found:
             with self.subTest(path=path):
                 self.assertIsNone(site.search(self._read(path)))
+
+    def test_binary_files_can_be_read(self):
+        path = os.path.join(self.dir, '.coverage')
+        with open(path, 'wb') as f:
+            f.write(b'SQLite\x00\xff\xfe')
+        self.assertIn('SQLite', self._read(path))
+
+    def test_route_protocol_name(self):
+        text = self._read(os.path.join(
+            ETC, 'iproute2/rt_protos.d/ovn-evpn-edge.conf'))
+        entries = [line.split() for line in text.splitlines()
+                   if line and not line.startswith('#')]
+        self.assertEqual([[str(kernel.ROUTE_PROTO), 'ovn-evpn-edge']],
+                         entries)
 
     def test_sample_config_has_every_option_with_a_comment(self):
         lines = self._read(SAMPLE).splitlines()
@@ -350,7 +415,9 @@ class TestSamples(test_agent.AgentTestCase):
         unit.optionxform = str
         unit.read_string(self._read(UNIT))
         self.assertEqual({
-            'Unit': {'After': 'frr.service network-online.target'},
+            'Unit': {'Description': 'OVN EVPN edge gateway agent',
+                     'After': 'frr.service network-online.target',
+                     'Wants': 'network-online.target'},
             'Service': {
                 'Type': 'simple',
                 'ExecStart': '/opt/ovn-evpn-edge/bin/ovn-evpn-edge '

@@ -23,6 +23,7 @@ from oslo_log import log as logging
 
 from ovn_evpn_edge import agent
 from ovn_evpn_edge import config
+from ovn_evpn_edge import nb
 from ovn_evpn_edge import state
 
 _COMMAND = cfg.StrOpt('command', positional=True, required=False,
@@ -35,6 +36,20 @@ _LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
 _KINDS = ('addresses', 'routes', 'networks')
 
 
+def _check_tls_files(ovn):
+    for name in ('ovn_nb_private_key', 'ovn_nb_certificate',
+                 'ovn_nb_ca_cert'):
+        path = ovn[name]
+        if not path:
+            raise ValueError('[ovn] %s is not set, an ssl remote needs it'
+                             % name)
+        try:
+            with open(path, 'rb') as f:
+                f.read(1)
+        except OSError as e:
+            raise ValueError('[ovn] %s: %s' % (name, e)) from e
+
+
 def check_config(conf):
     """Check all that the agent needs to run.
 
@@ -42,8 +57,8 @@ def check_config(conf):
     """
     if conf.bgp_as is None:
         raise ValueError('[DEFAULT] bgp_as is not set')
-    if not conf.ovn.ovn_nb_connection:
-        raise ValueError('[ovn] ovn_nb_connection is not set')
+    if nb.uses_tls(nb.parse_remotes(conf.ovn.ovn_nb_connection)):
+        _check_tls_files(conf.ovn)
     agent.Options.load(conf)
 
 

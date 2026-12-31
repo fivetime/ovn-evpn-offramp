@@ -46,6 +46,9 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(15, conf.frr_reconcile_interval)
         self.assertEqual(30, conf.removal_hold_time)
         self.assertEqual('/var/lib/ovn-evpn-edge/state.json', conf.state_file)
+        for name in ('ovn_nb_private_key', 'ovn_nb_certificate',
+                     'ovn_nb_ca_cert'):
+            self.assertIsNone(conf.ovn[name])
 
     def test_load_settings(self):
         conf = make_conf_from_text("""

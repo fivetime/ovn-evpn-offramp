@@ -1,4 +1,5 @@
 # Copyright 2021 Red Hat, Inc.
+# Modified for ovn-evpn-edge.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -38,7 +39,7 @@ default_opts = [
                min=1,
                mutable=True,
                help='Time (seconds) between re-sync actions to ensure frr '
-                    'configuration is correct, in case frr is restart.'),
+                    'configuration is correct, in case frr is restarted.'),
     cfg.IntOpt('removal_hold_time',
                default=30,
                min=0,
@@ -61,15 +62,12 @@ ovn_opts = [
                     'Use tcp:IP:PORT for TCP connection.\n'
                     'Use unix:FILE for unix domain socket connection.'),
     cfg.StrOpt('ovn_nb_private_key',
-               default='/etc/pki/tls/private/ovn-evpn-edge.key',
                help='The PEM file with private key for SSL connection to '
                     'OVN-NB-DB'),
     cfg.StrOpt('ovn_nb_certificate',
-               default='/etc/pki/tls/certs/ovn-evpn-edge.crt',
                help='The PEM file with certificate that certifies the '
                     'private key specified in ovn_nb_private_key'),
     cfg.StrOpt('ovn_nb_ca_cert',
-               default='/etc/ipa/ca.crt',
                help='The PEM file with CA certificate that OVN should use to'
                     ' verify certificates presented to it by SSL peers'),
 ]

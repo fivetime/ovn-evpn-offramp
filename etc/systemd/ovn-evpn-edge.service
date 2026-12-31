@@ -1,7 +1,9 @@
 # Stopping the agent changes neither the kernel nor FRR, and neither depends on
 # the agent: do not add ExecStop=, ExecStopPost=, BindsTo= or PartOf=.
 [Unit]
+Description=OVN EVPN edge gateway agent
 After=frr.service network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

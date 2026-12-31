@@ -180,6 +180,14 @@ class TestNbClient(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ovn_nb_connection'):
             nb.NbClient(test_config.make_conf([]), lambda: None)
 
+    def test_empty_remotes_are_dropped(self):
+        client = make_client(connection='tcp:192.0.2.1:6641, ,unix:/x,')
+        self.assertEqual(['tcp:192.0.2.1:6641', 'unix:/x'], client._remotes)
+        for value in (None, '', ' , ,'):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, 'ovn_nb_connection'):
+                nb.parse_remotes(value)
+
     def test_snapshot_before_sync_raises(self):
         client = make_client()
         self.assertFalse(client.synced())

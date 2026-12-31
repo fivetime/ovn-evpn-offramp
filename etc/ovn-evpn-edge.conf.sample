@@ -44,6 +44,9 @@ state_file = /var/lib/ovn-evpn-edge/state.json
 # database. Required.
 ovn_nb_connection = ssl:192.0.2.10:6641
 
+# The next three are required if one of the remotes is an ssl one, and not
+# used otherwise.
+
 # Private key (PEM) of the client certificate, for ssl.
 ovn_nb_private_key = /etc/ovn-evpn-edge/client.key
 

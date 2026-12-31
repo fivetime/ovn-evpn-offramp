@@ -122,6 +122,22 @@ class _NbIdl(connection.OvsdbIdl):
                                'database: %s' % e) from e
 
 
+def parse_remotes(value):
+    """Split the value of ovn_nb_connection into its remotes.
+
+    :raises ValueError: there is none.
+    """
+    remotes = [remote.strip() for remote in (value or '').split(',')]
+    remotes = [remote for remote in remotes if remote]
+    if not remotes:
+        raise ValueError('[ovn] ovn_nb_connection is not set')
+    return remotes
+
+
+def uses_tls(remotes):
+    return any(remote.startswith('ssl:') for remote in remotes)
+
+
 def make_idl(remotes, schema):
     helper = idlutils.create_schema_helper(schema)
     for table in TABLES:
@@ -148,11 +164,8 @@ class NbClient:
 
     def __init__(self, conf, on_change):
         ovn = conf.ovn
-        if not ovn.ovn_nb_connection:
-            raise ValueError('[ovn] ovn_nb_connection is not set')
-        self._remotes = [remote.strip()
-                         for remote in ovn.ovn_nb_connection.split(',')]
-        if any(remote.startswith('ssl:') for remote in self._remotes):
+        self._remotes = parse_remotes(ovn.ovn_nb_connection)
+        if uses_tls(self._remotes):
             self._set_tls_files(ovn)
         self._on_change = on_change
         self._stopping = threading.Event()
