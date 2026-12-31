@@ -85,6 +85,7 @@ class FakeNb:
 
     def __init__(self, snap=None, synced_value=True):
         self.snap = nb_fixture.real_shape() if snap is None else snap
+        self.connections = 0
         self.synced_value = synced_value
         self.started = self.stopped = 0
 
@@ -94,8 +95,17 @@ class FakeNb:
     def stop(self):
         self.stopped += 1
 
-    def synced(self):
-        return self.synced_value
+    @property
+    def synced_value(self):
+        return self._synced
+
+    @synced_value.setter
+    def synced_value(self, value):
+        self._synced = value
+        self.connections += value
+
+    def sync_id(self):
+        return self.connections if self._synced else None
 
     def snapshot(self):
         if not self.synced_value:
@@ -249,6 +259,23 @@ class TestReconcileOnce(AgentTestCase):
         a.reconcile_once()
         self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
         self.nb.synced_value = False
+        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+
+    def test_frr_only_after_a_quick_reconnect_does_not_trust_old_data(self):
+        a = self._converged()
+        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+        # Lost and back before any run has noticed.
+        self.nb.synced_value = False
+        self.nb.synced_value = True
+        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertTrue(a.reconcile_once().nb_synced)
+        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+
+    def test_frr_only_after_a_failed_full_run_is_not_synced(self):
+        a = self._converged()
+        with mock.patch.object(a.reconciler, 'run',
+                               side_effect=RuntimeError('boom')):
+            self.assertRaises(RuntimeError, a.reconcile_once)
         self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
 
     def test_nb_never_synced_does_nothing(self):
@@ -498,6 +525,66 @@ class TestLoop(AgentTestCase):
         self.assertNotIn('nb-client',
                          [t.name for t in threading.enumerate()])
 
+    def _stepping(self):
+        """Return an agent after its first full run, and its list of runs."""
+        a = self._agent()
+        runs = self._record_runs(a)
+        a._step()
+        self.assertEqual([False], runs)
+        runs.clear()
+        return a, runs
+
+    def _notify_and_step(self, a):
+        a.notify()
+        with mock.patch.object(agent, 'DEBOUNCE', 0):
+            a._step()
+
+    def test_change_that_leaves_the_snapshot_equal_is_skipped(self):
+        a, runs = self._stepping()
+        for _ in range(3):
+            self._notify_and_step(a)
+        self.assertEqual([], runs)
+        self.assertFalse(a._changed)
+        self.nb.snap = with_subnet(self.nb.snap, NEW_SUBNET)
+        self._notify_and_step(a)
+        self.assertEqual([False], runs)
+        self._notify_and_step(a)
+        self.assertEqual([False], runs)
+
+    def test_periodic_run_is_never_skipped(self):
+        a, runs = self._stepping()
+        self._notify_and_step(a)
+        a._last_full -= a.options.reconcile_interval
+        a._step()
+        self.assertEqual([False], runs)
+        # Also when there was a change at the same time.
+        a._last_full -= a.options.reconcile_interval
+        self._notify_and_step(a)
+        self.assertEqual([False, False], runs)
+
+    def test_change_is_not_skipped_when_the_sync_state_has_changed(self):
+        a, runs = self._stepping()
+        self.nb.synced_value = False
+        self._notify_and_step(a)
+        self.assertEqual([False], runs)
+        self.nb.synced_value = True
+        self._notify_and_step(a)
+        self.assertEqual([False] * 2, runs)
+        self.nb.synced_value = False
+        self.nb.synced_value = True
+        self._notify_and_step(a)
+        self.assertEqual([False] * 3, runs)
+
+    def test_change_is_not_skipped_after_a_failed_run(self):
+        a, runs = self._stepping()
+        a._last_full -= a.options.reconcile_interval
+        with (mock.patch.object(a.reconciler, 'run',
+                                side_effect=RuntimeError('boom')),
+              self.assertLogs('ovn_evpn_edge.agent', 'ERROR')):
+            a._step()
+        self._notify_and_step(a)
+        self.assertEqual([False], runs)
+
     def test_notify_is_debounced(self):
         a = self._agent()
         runs = self._record_runs(a)
@@ -505,6 +592,7 @@ class TestLoop(AgentTestCase):
             self._start(a)
             self.assertTrue(wait_for(lambda: runs))
             runs.clear()
+            self.nb.snap = with_subnet(self.nb.snap, NEW_SUBNET)
             for _ in range(20):
                 a.notify()
                 time.sleep(0.0005)
@@ -521,6 +609,8 @@ class TestLoop(AgentTestCase):
             runs.clear()
 
             def notified():
+                self.nb.snap = with_subnet(nb_fixture.real_shape(),
+                                           '2001:db8:5:%x::/64' % len(runs))
                 a.notify()
                 return len(runs) >= 3
             self.assertTrue(wait_for(notified))

@@ -94,9 +94,10 @@ class Agent:
         # Held during a reconciliation.
         self._lock = threading.Lock()
         # The last contents of the OVN NB database seen by this process, and
-        # whether the last full reconciliation could take them.
+        # the NbClient.sync_id() they had if the last full reconciliation
+        # could take them and has completed, otherwise None.
         self._snapshot = None
-        self._snapshot_current = False
+        self._snapshot_sync_id = None
 
         # Requests to the loop. Each is a flag that is set first, and then an
         # item in the queue to wake the loop up. A signal handler may
@@ -134,33 +135,56 @@ class Agent:
         """Reconcile now and return the Report.
 
         With frr_only the NB data of the last full run is used. A network of
-        a new pool is thus never announced before its address is added.
+        a new pool is thus never announced before its address is added. The
+        data only counts as synchronised while the connection it came from
+        lasts.
         """
         with self._lock:
             options = self.options
+            sync_id = self._snapshot_sync_id
             if not frr_only:
-                self._snapshot_current = self._update_snapshot()
-            nb_synced = self._snapshot_current and self.nb.synced()
+                self._snapshot_sync_id = None
+                sync_id = self._update_snapshot()
+            nb_synced = sync_id is not None and sync_id == self.nb.sync_id()
             desired = None
             if self._snapshot is not None:
                 desired = model.compute_desired(self._snapshot,
                                                 options.settings)
-            return self.reconciler.run(
+            report = self.reconciler.run(
                 desired, devices=options.devices, nb_synced=nb_synced,
                 enforce=options.enforce, hold_time=options.hold_time,
                 frr_only=frr_only, guard_gap=options.guard_gap)
+            self._snapshot_sync_id = sync_id
+            return report
 
     def _update_snapshot(self):
-        """Take a new snapshot if possible and return whether it was."""
-        if not self.nb.synced():
-            return False
+        """Take a new snapshot if possible.
+
+        :returns: its sync_id, None if there is no new snapshot.
+        """
+        # Asked first: if there is a new connection in between, the snapshot
+        # is taken for an old one, and not the other way round.
+        sync_id = self.nb.sync_id()
+        if sync_id is None:
+            return None
         try:
             self._snapshot = self.nb.snapshot()
         except RuntimeError as e:
             # The connection was lost since we asked.
             LOG.info('keeping the last OVN NB data: %s', e)
-            return False
-        return True
+            return None
+        return sync_id
+
+    def _is_reconciled(self):
+        """Whether the last full run has used what is in the database now."""
+        with self._lock:
+            sync_id = self._snapshot_sync_id
+            if sync_id is None or sync_id != self.nb.sync_id():
+                return False
+            try:
+                return self.nb.snapshot() == self._snapshot
+            except RuntimeError:
+                return False
 
     def reload(self):
         """Read the configuration files again and reconcile.
@@ -180,8 +204,12 @@ class Agent:
                  'enforce' if options.enforce else 'observe')
         self._try_reconcile()
 
-    def _try_reconcile(self, frr_only=False):
-        """Reconcile unless stopping; log what goes wrong."""
+    def _try_reconcile(self, frr_only=False, only_if_changed=False):
+        """Reconcile unless stopping; log what goes wrong.
+
+        :param only_if_changed: do nothing if the last full run has already
+                                seen the same NB data.
+        """
         if self._stopping:
             return
         if not frr_only:
@@ -189,6 +217,8 @@ class Agent:
             self._changed = False
             self._change_due = math.inf
         try:
+            if only_if_changed and self._is_reconciled():
+                return
             self.reconcile_once(frr_only)
         except Exception:
             LOG.exception('reconciliation failed, trying again later')
@@ -215,15 +245,16 @@ class Agent:
         now = time.monotonic()
         if self._changed and self._change_due == math.inf:
             self._change_due = now + DEBOUNCE
-        full_due = min(self._change_due,
-                       self._last_full + self.options.reconcile_interval)
+        full_due = self._last_full + self.options.reconcile_interval
         frr_due = self._last_frr + self.options.frr_reconcile_interval
         if now >= full_due:
             self._try_reconcile()
+        elif now >= self._change_due:
+            self._try_reconcile(only_if_changed=True)
         elif now >= frr_due:
             self._try_reconcile(frr_only=True)
         else:
-            self._wait(min(full_due, frr_due) - now)
+            self._wait(min(full_due, self._change_due, frr_due) - now)
 
     def _wait(self, timeout):
         try:

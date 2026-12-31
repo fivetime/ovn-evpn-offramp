@@ -38,6 +38,15 @@ SCHEMA = 'OVN_Northbound'
 TABLES = ('Logical_Router', 'Logical_Router_Port',
           'Logical_Router_Static_Route', 'Logical_Switch',
           'Logical_Switch_Port')
+# The columns that build_snapshot() reads. The others are not monitored: a
+# change of the state of some virtual machine must not wake up the agent.
+COLUMNS = {
+    'Logical_Router': ('name', 'ports', 'static_routes'),
+    'Logical_Router_Port': ('name', 'networks'),
+    'Logical_Router_Static_Route': ('ip_prefix', 'nexthop', 'external_ids'),
+    'Logical_Switch': ('name', 'ports'),
+    'Logical_Switch_Port': ('type', 'options'),
+}
 
 # Longest time (seconds) between two attempts to connect.
 RETRY_INTERVAL = 5
@@ -116,7 +125,7 @@ class _NbIdl(connection.OvsdbIdl):
 def make_idl(remotes, schema):
     helper = idlutils.create_schema_helper(schema)
     for table in TABLES:
-        helper.register_table(table)
+        helper.register_columns(table, list(COLUMNS[table]))
     idl = _NbIdl(','.join(remotes), helper, leader_only=False)
     _limit_backoff(idl._session)
     return idl
@@ -149,9 +158,10 @@ class NbClient:
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._run, name='nb-client',
                                         daemon=True)
-        # Guards _idl and all the rows in it.
+        # Guards _idl and all the rows in it, and _idl_count.
         self._lock = threading.Lock()
         self._idl = None
+        self._idl_count = 0
 
     @staticmethod
     def _set_tls_files(ovn):
@@ -180,6 +190,17 @@ class NbClient:
         """Whether snapshot() can be called."""
         with self._lock:
             return self._in_sync()
+
+    def sync_id(self):
+        """Identify the connection that the current contents belong to.
+
+        :returns: None when not synchronised, otherwise a value that is
+                  different after every loss of the connection.
+        """
+        with self._lock:
+            if not self._in_sync():
+                return None
+            return self._idl_count, self._idl._last_seqno
 
     def snapshot(self):
         """Return a consistent copy of the current contents.
@@ -257,6 +278,7 @@ class NbClient:
         idl = make_idl(self._remotes, schema)
         with self._lock:
             self._idl = idl
+            self._idl_count += 1
         was_synced = False
         last_synced = time.monotonic()
         try:

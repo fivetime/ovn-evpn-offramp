@@ -198,6 +198,9 @@ class TestNbClient(unittest.TestCase):
 
     def test_server_restart_goes_unsynced_then_resyncs(self):
         self.start_and_sync()
+        first = self.client.sync_id()
+        self.assertIsNotNone(first)
+        self.assertEqual(first, self.client.sync_id())
         self.stop_server()
         self.assertTrue(wait_for(lambda: not self.client.synced(), 5),
                         'still synced')
@@ -221,9 +224,11 @@ class TestNbClient(unittest.TestCase):
                 self.assertFalse(wait_for(self.client.synced, 1))
         os.unlink(self.sock)
         self.assertEqual(2, self.changes)
+        self.assertIsNone(self.client.sync_id())
 
         self.start_server()
         self.assertTrue(wait_for(self.client.synced), 'not synced again')
+        self.assertNotIn(self.client.sync_id(), (None, first))
         self.assertEqual(SNAPSHOT, self.client.snapshot())
         self.assertTrue(wait_for(lambda: self.changes == 3),
                         'no callback for the resync')
@@ -234,6 +239,7 @@ class TestNbClient(unittest.TestCase):
                 self.assertLogs(nb.LOG, 'WARNING'):
             self.start_and_sync()
             first = self.client._idl
+            first_id = self.client.sync_id()
             self.stop_server()
             self.assertTrue(wait_for(lambda: self.client._idl is None),
                             'did not start over')
@@ -241,12 +247,17 @@ class TestNbClient(unittest.TestCase):
             self.start_server()
             self.assertTrue(wait_for(self.client.synced), 'not synced again')
         self.assertIsNot(first, self.client._idl)
+        self.assertNotIn(self.client.sync_id(), (None, first_id))
         self.assertEqual(SNAPSHOT, self.client.snapshot())
         # Synchronised, lost, synchronised.
         self.assertTrue(wait_for(lambda: self.changes == 3))
 
     def test_only_five_tables_monitored(self):
         self.start_and_sync()
+        self.assertEqual(
+            {name: set(columns) for name, columns in nb.COLUMNS.items()},
+            {name: set(table.columns)
+             for name, table in self.client._idl.tables.items()})
         self.transact(insert('NB_Global', 'g', name='x'))
         self.transact(insert('Load_Balancer', 'lb', name='lb'))
         self.assertFalse(wait_for(lambda: self.changes != 1, 1),
@@ -254,3 +265,17 @@ class TestNbClient(unittest.TestCase):
         # The same kind of change in one of the five is noticed.
         self.transact(insert('Logical_Switch', 's', name='new'))
         self.assertTrue(wait_for(lambda: self.changes == 2))
+
+    def test_unread_column_change_triggers_no_callback(self):
+        self.start_and_sync()
+
+        def update(**row):
+            self.transact({'op': 'update', 'table': 'Logical_Switch_Port',
+                           'where': [['name', '==', 'lsp_ext']], 'row': row})
+        update(up=True)
+        update(addresses='router')
+        self.assertFalse(wait_for(lambda: self.changes != 1, 1),
+                         'callback for a column that is not used')
+        update(options=['map', [['router-port', 'lrp-other']]])
+        self.assertTrue(wait_for(lambda: self.changes == 2))
+        self.assertIn('lrp-other', self.client.snapshot().external_ports)

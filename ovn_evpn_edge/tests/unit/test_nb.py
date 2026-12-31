@@ -183,6 +183,7 @@ class TestNbClient(unittest.TestCase):
     def test_snapshot_before_sync_raises(self):
         client = make_client()
         self.assertFalse(client.synced())
+        self.assertIsNone(client.sync_id())
         with self.assertRaises(RuntimeError):
             client.snapshot()
         client.stop()
@@ -255,14 +256,23 @@ class TestIdl(unittest.TestCase):
     def setUp(self):
         column = {'type': 'string'}
         schema = {'name': 'OVN_Northbound', 'version': '1.0.0',
-                  'tables': {name: {'columns': {'name': column}}
-                             for name in nb.TABLES}}
+                  'tables': {
+                      name: {'columns': dict.fromkeys(
+                          ('name', 'unread', *nb.COLUMNS[name]), column)}
+                      for name in nb.TABLES}}
         self.idl = nb.make_idl([UNREACHABLE], schema)
         self.addCleanup(self.idl.close)
 
     def test_any_cluster_member_will_do(self):
         self.assertFalse(self.idl.leader_only)
         self.assertEqual(set(nb.TABLES), set(self.idl.tables))
+
+    def test_only_columns_of_the_snapshot_are_monitored(self):
+        self.assertEqual(set(nb.TABLES), set(nb.COLUMNS))
+        self.assertEqual(
+            {name: set(columns) for name, columns in nb.COLUMNS.items()},
+            {name: set(table.columns)
+             for name, table in self.idl.tables.items()})
 
     def test_in_sync_needs_contents_of_the_current_connection(self):
         idl = self.idl
