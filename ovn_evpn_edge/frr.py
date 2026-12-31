@@ -20,6 +20,8 @@ import re
 import subprocess
 
 TIMEOUT = 10
+# of vtysh output quoted in an exception
+MAX_DETAIL = 300
 
 _UNICAST = ('address-family ipv4 unicast', 'address-family ipv6 unicast')
 # FRR appends "as-notation" to the line when it is set for the instance;
@@ -38,19 +40,28 @@ def _normalise(prefix):
     return str(ipaddress.ip_network(prefix, strict=False))
 
 
-def parse_networks(running_config, bgp_as):
-    """Return the unicast networks of the default VRF BGP instance."""
+def _error_lines(output):
+    return [line for line in output.splitlines()
+            if line.lstrip().startswith('%')]
+
+
+def _parse(running_config, bgp_as):
+    """Like parse_networks, but None if the instance is not configured."""
     # asplain, or asdot if FRR is told to print AS numbers that way
     names = {str(bgp_as), '%d.%d' % (bgp_as >> 16, bgp_as & 0xffff)}
-    networks = set()
+    networks = None
     in_router = in_unicast = False
     for line in running_config.splitlines():
         words = line.split()
+        if not words:
+            continue
         if not line[:1].isspace():
             match = _ROUTER_BGP.fullmatch(line)
             in_router = bool(match) and match.group(1) in names
             in_unicast = False
-        elif not in_router or not words:
+            if in_router and networks is None:
+                networks = set()
+        elif not in_router:
             continue
         elif words[0] == 'address-family':
             in_unicast = ' '.join(words) in _UNICAST
@@ -62,6 +73,15 @@ def parse_networks(running_config, bgp_as):
             except ValueError:
                 pass
     return networks
+
+
+def parse_networks(running_config, bgp_as):
+    """Return the unicast networks of the default VRF BGP instance.
+
+    The set is empty both for an instance without networks and for a
+    configuration without the instance.
+    """
+    return _parse(running_config, bgp_as) or set()
 
 
 def _run(argv):
@@ -81,7 +101,20 @@ class Frr:
         self._run = run
 
     def networks(self):
-        return parse_networks(self._vtysh('show running-config'), self.bgp_as)
+        """Return the unicast networks of the instance.
+
+        An empty set means that the instance has none.  A running
+        configuration without the instance (bgpd not running or still
+        loading, wrong ``bgp_as``) raises FrrError instead, because
+        add_network would create the instance.
+        """
+        output = self._vtysh('show running-config')
+        networks = _parse(output, self.bgp_as)
+        if networks is None:
+            detail = '; '.join(_error_lines(output))[:MAX_DETAIL]
+            raise FrrError('no "router bgp %d" in the running configuration%s'
+                           % (self.bgp_as, detail and ': ' + detail))
+        return networks
 
     def add_network(self, prefix):
         self._configure('network', prefix)
@@ -101,8 +134,7 @@ class Frr:
                              'address-family %s unicast' % family,
                              '%s %s' % (command, prefix))
         # vtysh often exits with status 0 after rejecting a command.
-        errors = [line for line in output.splitlines()
-                  if line.lstrip().startswith('%')]
+        errors = _error_lines(output)
         if errors:
             raise FrrError('vtysh rejected "%s %s": %s'
                            % (command, prefix, '; '.join(errors)))
@@ -114,7 +146,10 @@ class Frr:
         try:
             return self._run(argv)
         except subprocess.CalledProcessError as e:
-            output = ' '.join(filter(None, (e.output, e.stderr))).strip()
-            raise FrrError('%s: %s' % (e, output)) from e
+            # Not all of stdout: a running configuration holds passwords.
+            lines = (e.stderr or '').splitlines()
+            lines += _error_lines(e.output or '')
+            detail = '; '.join(lines)[:MAX_DETAIL]
+            raise FrrError('%s: %s' % (e, detail)) from e
         except (OSError, subprocess.SubprocessError) as e:
             raise FrrError('cannot run vtysh: %s' % e) from e

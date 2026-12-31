@@ -95,6 +95,26 @@ class ParseNetworksTestCase(unittest.TestCase):
                   'exit\n' % AS)
         self.assertEqual(set(), frr.parse_networks(config, AS))
 
+    def test_parse_empty_line_does_not_end_the_block(self):
+        config = ('router bgp %d\n'
+                  ' address-family ipv4 unicast\n'
+                  '  network 192.0.2.0/24\n'
+                  '\n'
+                  '  network 198.51.100.0/24\n'
+                  ' exit-address-family\n'
+                  'exit\n' % AS)
+        self.assertEqual({'192.0.2.0/24', '198.51.100.0/24'},
+                         frr.parse_networks(config, AS))
+
+    def test_parse_ignores_network_after_exit_address_family(self):
+        config = ('router bgp %d\n'
+                  ' address-family ipv4 unicast\n'
+                  '  network 192.0.2.0/24\n'
+                  ' exit-address-family\n'
+                  ' network 198.51.100.0/24\n'
+                  'exit\n' % AS)
+        self.assertEqual({'192.0.2.0/24'}, frr.parse_networks(config, AS))
+
     def test_parse_asdot(self):
         asdot = '%d.%d' % (AS >> 16, AS & 0xffff)
         for line in ('router bgp %s' % asdot,
@@ -121,6 +141,44 @@ class FrrTestCase(unittest.TestCase):
         self.output = SAMPLE
         self.assertIn('100.64.0.0/15', self.frr.networks())
         self.assertEqual([['vtysh', '-c', 'show running-config']], self.calls)
+
+    def test_networks_of_an_instance_without_networks(self):
+        self.output = 'router bgp %d\n bgp router-id 192.0.2.1\nexit\n' % AS
+        self.assertEqual(set(), self.frr.networks())
+
+    def test_networks_without_instance_raises(self):
+        for output in ('',
+                       'Building configuration...\n!\nend\n',
+                       '% Can\'t connect to bgpd\n',
+                       section('router bgp 65000'),
+                       section('router bgp %d vrf red' % AS)):
+            self.output = output
+            with self.assertRaises(frr.FrrError, msg=output):
+                self.frr.networks()
+
+    def test_failure_text_has_only_stderr_and_error_lines(self):
+        stdout = ('router bgp %d\n'
+                  ' neighbor LEAF password s3cret\n'
+                  '%% bgpd failed\n'
+                  ' neighbor 192.0.2.1 password hunter2\n' % AS)
+        failure = subprocess.CalledProcessError(
+            1, ['vtysh'], output=stdout, stderr='connection lost\n')
+        f = frr.Frr(AS, run=mock.Mock(side_effect=failure))
+        with self.assertRaises(frr.FrrError) as error:
+            f.networks()
+        text = str(error.exception)
+        self.assertIn('connection lost', text)
+        self.assertIn('% bgpd failed', text)
+        for secret in ('password', 's3cret', 'hunter2'):
+            self.assertNotIn(secret, text)
+
+    def test_failure_text_is_truncated(self):
+        failure = subprocess.CalledProcessError(
+            1, ['vtysh'], output='% x\n' * 1000, stderr='y' * 10000)
+        f = frr.Frr(AS, run=mock.Mock(side_effect=failure))
+        with self.assertRaises(frr.FrrError) as error:
+            f.networks()
+        self.assertLess(len(str(error.exception)), 500)
 
     def test_add_network_v4_command(self):
         self.frr.add_network('192.0.2.0/24')
