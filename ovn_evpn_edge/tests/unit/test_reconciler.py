@@ -85,6 +85,8 @@ class TestReconciler(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = os.path.join(tmp.name, 'state.json')
         self.t = 0
+        # What the wall clock is ahead of the time that has passed.
+        self.step = 0
         self._use(fakes.FakeKernel(), fakes.FakeFrr())
 
     def _use(self, kernel, frr_, st=None):
@@ -92,7 +94,8 @@ class TestReconciler(unittest.TestCase):
         self.f = frr_
         self.st = st or state.State(self.path)
         self.r = reconciler.Reconciler(self.k, self.f, self.st,
-                                       now=lambda: self.t)
+                                       now=lambda: self.t + self.step,
+                                       monotonic=lambda: self.t)
 
     def _run(self, desired=D, at=None, **kwargs):
         if at is not None:
@@ -816,8 +819,68 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(8, len(report.held))
         report = self._run(NOTHING, at=at + 31)
         self.assertEqual(8, len(report.refused))
-        self.assertEqual(at + 31, self.st.bulk_since)
+        self.assertEqual(at + 31 + self.step, self.st.bulk_since)
         self.assertEqual([], self._writes())
+
+    def test_clock_step_does_not_change_the_hold(self):
+        for step in (3600, -3600, 100, -100):
+            with self.subTest(step=step):
+                self.t = self.step = 0
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                self._run(without(D, R1), at=0)
+                self.step = step
+                for t in (10, 29):
+                    self.assertEqual(
+                        1, len(self._run(without(D, R1), at=t).held))
+                self.assertEqual([], self._writes())
+                # In the state file the timers are in wall clock time.
+                self.assertEqual({repr(R1): step}, self.st.missing_since)
+                self.assertEqual(29 + step, self.st.guard_checked)
+                report = self._run(without(D, R1), at=30)
+                self.assertEqual([repr(R1)], report.deleted)
+
+    def test_slow_run_is_no_clock_step(self):
+        self._converge()
+        real = self.k.addresses
+
+        def slow(device):
+            self.t += 8
+            return real(device)
+        with mock.patch.object(self.k, 'addresses', slow):
+            self._run(without(D, R1), at=0)
+        self._run(without(D, R1), at=10)
+        self.assertEqual({repr(R1): 0}, self.st.missing_since)
+        self.assertEqual(10, self.st.guard_checked)
+
+    def test_clock_step_does_not_change_the_bulk_timer(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self.step = 100000
+        report = self._run_through(NOTHING, 60, 630)
+        self.assertEqual(8, len(report.refused))
+        self.assertEqual([], self._writes())
+        self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
+
+    def test_clock_set_back_does_not_hide_a_gap(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self.step = -3600
+        self._assert_starts_over(3631)
+
+    def test_clock_set_back_over_a_restart_starts_over(self):
+        self._converge()
+        self._run(NOTHING, at=900)
+        self._run(NOTHING, at=1031)
+        self._restart()
+        # It is 1000 again, which is still 100 seconds after the first run.
+        self.step = -32
+        report = self._run(NOTHING, at=1032)
+        self.assertEqual(8, len(report.held))
+        self.assertEqual({1000}, set(self.st.missing_since.values()))
+        self.assertIsNone(self.st.bulk_since)
 
     def test_quick_restart_keeps_timers(self):
         self._converge()

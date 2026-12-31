@@ -80,17 +80,19 @@ class Agent:
 
     :param nb: the NB client, :param kernel: the kernel and :param frr: FRR;
                the real ones by default.
-    :param now: the wall clock of the reconciler.
+    :param now: the wall clock and :param monotonic: the monotonic clock of
+                the reconciler.
     """
 
-    def __init__(self, conf, nb=None, kernel=None, frr=None, now=time.time):
+    def __init__(self, conf, nb=None, kernel=None, frr=None, now=time.time,
+                 monotonic=time.monotonic):
         self.conf = conf
         self.options = Options.load(conf)
         self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
         self.reconciler = reconciler.Reconciler(
             kernel_module.Kernel() if kernel is None else kernel,
             frr_module.Frr(conf.bgp_as) if frr is None else frr,
-            state.State.load(conf.state_file), now=now)
+            state.State.load(conf.state_file), now=now, monotonic=monotonic)
         # Held during a reconciliation.
         self._lock = threading.Lock()
         # The last contents of the OVN NB database seen by this process, and

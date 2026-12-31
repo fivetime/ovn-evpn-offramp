@@ -26,7 +26,8 @@ its destination: a tenant could otherwise take away the route of another one.
 
 Only time in which the guards were evaluated counts for the two timers: after
 a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
-they start over.
+they start over. They hold wall clock times, so that they survive a restart,
+but are moved along when the wall clock is set.
 """
 
 import collections
@@ -158,11 +159,16 @@ class Reconciler:
     Not thread-safe: the caller must not let two runs overlap.
     """
 
-    def __init__(self, kernel, frr, state, now=time.time):
+    def __init__(self, kernel, frr, state, now=time.time,
+                 monotonic=time.monotonic):
         self.kernel = kernel
         self.frr = frr
         self.state = state
         self._now = now
+        self._monotonic = monotonic
+        # How far the wall clock was ahead of the monotonic one when the
+        # guards were last evaluated by this process.
+        self._clock_offset = None
         self._list = {'addresses': kernel.addresses,
                       'routes': kernel.routes,
                       'networks': lambda _: frr.networks()}
@@ -195,6 +201,8 @@ class Reconciler:
         """
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
+        # Read together with the time, before anything that takes long.
+        clock_offset = report.time - self._monotonic()
         if self.state.load_error:
             report.errors.append('state file not usable, nothing in it is '
                                  'owned any more: %s' % self.state.load_error)
@@ -222,7 +230,7 @@ class Reconciler:
                                           key=repr)
                         if self._configured(obj, devices)]
             if enforce:
-                self._start_guards(report.time, guard_gap)
+                self._start_guards(report.time, clock_offset, guard_gap)
                 if self._delete_unwanted(unwanted, wanted, actual, devices,
                                          hold_time, report):
                     # What was in the way of an addition may be gone.
@@ -392,13 +400,36 @@ class Reconciler:
 
     # Deleting
 
-    def _start_guards(self, now, guard_gap):
-        """Start the timers over if the guards were not evaluated lately."""
+    def _start_guards(self, now, clock_offset, guard_gap):
+        """Start the timers over if the guards were not evaluated lately.
+
+        That is also so if the last time is in the future, because the clock
+        was set back while the agent was not running.
+        """
+        self._follow_clock(clock_offset)
         checked = self.state.guard_checked
-        if checked is None or not now - checked <= guard_gap:
+        if checked is None or not 0 <= now - checked <= guard_gap:
             self.state.missing_since.clear()
             self.state.bulk_since = None
         self.state.guard_checked = now
+
+    def _follow_clock(self, offset):
+        """Move the timers by what the wall clock was set since last time.
+
+        The time measured with them is then that of the monotonic clock.
+
+        :param offset: how far the wall clock is ahead of that now.
+        """
+        if self._clock_offset is not None:
+            step = offset - self._clock_offset
+            timers = self.state.missing_since
+            for key in timers:
+                timers[key] += step
+            if self.state.bulk_since is not None:
+                self.state.bulk_since += step
+            if self.state.guard_checked is not None:
+                self.state.guard_checked += step
+        self._clock_offset = offset
 
     def _delete_unwanted(self, unwanted, wanted, actual, devices, hold_time,
                          report):

@@ -146,7 +146,7 @@ class AgentTestCase(unittest.TestCase):
         self._configure(**options)
         conf = test_config.make_conf(['--config-file', self.path])
         return agent.Agent(conf, nb=self.nb, kernel=self.k, frr=self.f,
-                           now=lambda: self.t)
+                           now=lambda: self.t, monotonic=lambda: self.t)
 
     def _writes(self):
         return self.k.writes + self.f.writes
