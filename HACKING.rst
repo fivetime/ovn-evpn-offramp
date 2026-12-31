@@ -1,4 +1,4 @@
-ovn-bgp-agent Style Commandments
-===============================================
+ovn-evpn-edge Style Commandments
+================================
 
 Read the OpenStack Style Commandments https://docs.openstack.org/hacking/latest/
