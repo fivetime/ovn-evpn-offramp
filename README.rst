@@ -41,6 +41,10 @@ Copy ``etc/ovn-evpn-edge.conf.sample`` to
 override file permissions, so root must own the files it reads, such as the
 private key.
 
+Optionally, copy ``etc/iproute2/rt_protos.d/ovn-evpn-edge.conf`` to
+``/etc/iproute2/rt_protos.d``. ``ip route`` then shows the protocol number of
+the routes of the agent, 201, as ``ovn-evpn-edge``.
+
 Copy ``etc/systemd/ovn-evpn-edge.service`` to ``/etc/systemd/system``, then
 start the agent, now and at every boot::
 
@@ -59,3 +63,44 @@ the sample marks as such need a restart instead.
 
 Stopping, restarting, upgrading or reloading the agent never changes the
 kernel or FRR by itself. While it is stopped, everything it has added stays.
+Only one agent can run with a state file: a second one refuses to start.
+
+Operations
+----------
+
+What the agent adds is not in the configuration files of the system, so other
+tools can remove it. The agent puts it back, but not at once:
+
+* ``systemctl reload frr`` and a restart of FRR remove the ``network``
+  statements of the agent. They are missing until the next check of FRR, up to
+  ``frr_reconcile_interval`` seconds later.
+* Recreating the bridge, for example with ``netplan apply``, removes the
+  addresses and routes of the agent. They are missing until the next full run,
+  up to ``reconcile_interval`` seconds later.
+
+Some deletes are delayed or not done at all:
+
+* The gateway address of a pool is only removed after it has been unwanted for
+  at least ten minutes. The same holds if everything the agent owns of a kind
+  (addresses, routes or networks), or a large part of all it owns, is to go at
+  once: that looks more like bad data than like a change. Until then the
+  status lists these under ``refused``, together with any other delete that is
+  due.
+* If tenant networks of several routers overlap, no new route is added for
+  them. A route that the agent has added before stays as it is until the
+  overlap is gone, and is listed under ``contested``; the routers are named
+  under ``problems``.
+
+The state file decides what may be removed:
+
+* If it is lost or damaged, everything the agent has added so far is permanent:
+  the agent takes it for the work of somebody else and never deletes it.
+  Remove what is not needed any more by hand.
+* If the agent is killed between adding a route and saving the file, that route
+  does not belong to it either. It is never removed, and shows as a permanent
+  conflict once the route should have another next hop. Find the routes with
+  ``ip route show proto 201`` and ``ip -6 route show proto 201``, compare them
+  with ``owned`` in the status, and delete those that are missing there.
+* FRR does not record who has entered a ``network`` statement. If you enter one
+  again that the agent owns, for example to add a route-map, it still belongs
+  to the agent, which removes it with ``no network`` when the pool is gone.
