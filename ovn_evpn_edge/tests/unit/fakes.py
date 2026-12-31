@@ -1,0 +1,126 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""In-memory stand-ins for the kernel and FRR.
+
+They refuse what the real ones refuse. ``writes`` records every write call,
+also the refused ones and those that change nothing.
+"""
+
+from ovn_evpn_edge import frr
+from ovn_evpn_edge import kernel
+
+
+class FakeKernel:
+    """Like kernel.Kernel, on sets of addresses and routes.
+
+    ``owned_proto`` holds the routes that carry the protocol number of the
+    agent. ``fail_devices`` do not exist; the methods named in
+    ``fail_writes`` raise a plain KernelError.
+    """
+
+    def __init__(self, addresses=(), routes=()):
+        self.all_addresses = set(addresses)
+        self.all_routes = set(routes)
+        self.owned_proto = set()
+        self.fail_devices = set()
+        self.fail_writes = set()
+        self.writes = []
+
+    def wipe(self):
+        """Drop everything, as a restart of the network service would."""
+        self.all_addresses.clear()
+        self.all_routes.clear()
+        self.owned_proto.clear()
+
+    def _look_up(self, device):
+        if device in self.fail_devices:
+            raise kernel.DeviceNotFound('%s: no such device' % device)
+
+    def _write(self, method, obj):
+        self.writes.append((method, obj))
+        self._look_up(obj.device)
+        if method in self.fail_writes:
+            raise kernel.KernelError('%s: %s refused' % (obj.device, method))
+
+    def _routes_to(self, dst):
+        return {r for r in self.all_routes if r.dst == dst}
+
+    def addresses(self, device):
+        self._look_up(device)
+        return {a for a in self.all_addresses if a.device == device}
+
+    def routes(self, device):
+        self._look_up(device)
+        return {r for r in self.all_routes if r.device == device}
+
+    def add_address(self, address):
+        self._write('add_address', address)
+        self.all_addresses.add(address)
+
+    def del_address(self, address):
+        self._write('del_address', address)
+        self.all_addresses.discard(address)
+
+    def add_route(self, route):
+        self._write('add_route', route)
+        existing = self._routes_to(route.dst)
+        if existing == {route}:
+            return
+        if existing:
+            raise kernel.RouteExists('%s: there is: %s' % (
+                route.device, sorted(existing, key=repr)))
+        self.all_routes.add(route)
+        self.owned_proto.add(route)
+
+    def replace_route(self, route):
+        self._write('replace_route', route)
+        existing = self._routes_to(route.dst)
+        if len(existing) != 1 or not existing <= self.owned_proto:
+            raise kernel.RouteExists('%s: there is: %s' % (
+                route.device, sorted(existing, key=repr)))
+        self.all_routes -= existing
+        self.owned_proto -= existing
+        self.all_routes.add(route)
+        self.owned_proto.add(route)
+
+    def del_route(self, route):
+        self._write('del_route', route)
+        if route in self.owned_proto:
+            self.owned_proto.discard(route)
+            self.all_routes.discard(route)
+
+
+class FakeFrr:
+    """Like frr.Frr, on a set of prefixes. ``down`` fails every method."""
+
+    def __init__(self, networks=()):
+        self.all_networks = set(networks)
+        self.down = False
+        self.writes = []
+
+    def _check_up(self):
+        if self.down:
+            raise frr.FrrError('frr is down')
+
+    def networks(self):
+        self._check_up()
+        return set(self.all_networks)
+
+    def add_network(self, prefix):
+        self.writes.append(('add_network', prefix))
+        self._check_up()
+        self.all_networks.add(prefix)
+
+    def del_network(self, prefix):
+        self.writes.append(('del_network', prefix))
+        self._check_up()
+        self.all_networks.discard(prefix)

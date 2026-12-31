@@ -1,0 +1,595 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import copy
+import dataclasses
+import json
+import logging
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from ovn_evpn_edge import frr
+from ovn_evpn_edge import model
+from ovn_evpn_edge import reconciler
+from ovn_evpn_edge import state
+from ovn_evpn_edge.tests.unit import fakes
+from ovn_evpn_edge.tests.unit import nb_fixture
+
+DEVICE = nb_fixture.DEVICE
+D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
+NOTHING = model.Desired(frozenset(), frozenset(), frozenset(), ())
+
+N4 = '100.64.0.0/15'
+N4B = '203.0.113.0/24'
+N6 = '2001:db8:ef28:2a00:2:1::/96'
+AGGREGATE = '2001:db8:ef28:2a00:2::/80'
+
+A4 = model.Address(DEVICE, '100.64.0.1/15')
+R1, R2 = sorted(D.routes, key=repr)
+OTHER_VIA = '2001:db8:ef28:2a00:2:1:0:9999'
+
+
+def today():
+    """The gateway as it is configured by hand."""
+    return (fakes.FakeKernel(D.addresses, D.routes),
+            fakes.FakeFrr({N4, N4B, AGGREGATE}))
+
+
+def without(desired, *objects):
+    """Return desired without some addresses, routes or networks."""
+    return dataclasses.replace(
+        desired,
+        addresses=desired.addresses - set(objects),
+        routes=desired.routes - set(objects),
+        networks=desired.networks - set(objects))
+
+
+class TestReconciler(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        tmp = tempfile.TemporaryDirectory(dir='/var/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, 'state.json')
+        self.t = 0
+        self._use(fakes.FakeKernel(), fakes.FakeFrr())
+
+    def _use(self, kernel, frr_, st=None):
+        self.k = kernel
+        self.f = frr_
+        self.st = st or state.State(self.path)
+        self.r = reconciler.Reconciler(self.k, self.f, self.st,
+                                       now=lambda: self.t)
+
+    def _run(self, desired=D, at=None, **kwargs):
+        if at is not None:
+            self.t = at
+        args = {'devices': {DEVICE}, 'nb_synced': True, 'enforce': True,
+                'hold_time': 30}
+        args.update(kwargs)
+        return self.r.run(desired, **args)
+
+    def _converge(self):
+        """Let the agent add everything itself, then forget the writes."""
+        report = self._run()
+        self.assertEqual([], report.errors + report.conflicts)
+        self.assertEqual(8, len(self._owned()))
+        self._clear_writes()
+
+    def _clear_writes(self):
+        self.k.writes.clear()
+        self.f.writes.clear()
+
+    def _owned(self):
+        return self.st.addresses | self.st.routes | self.st.networks
+
+    def _writes(self):
+        return self.k.writes + self.f.writes
+
+    def _names(self):
+        return [name for name, _ in self._writes()]
+
+    def _assert_mentions(self, text, entries):
+        self.assertTrue(any(text in entry for entry in entries),
+                        '%s not in %s' % (text, entries))
+
+    # Adding
+
+    def test_todays_config_needs_no_writes_and_owns_nothing(self):
+        self._use(*today())
+        report = self._run()
+        self.assertEqual([], self._writes())
+        self.assertEqual(set(), self._owned())
+        self.assertEqual([], report.added + report.deleted +
+                         report.conflicts + report.errors + report.problems)
+
+    def test_empty_gateway_gets_everything_in_order(self):
+        calls = mock.Mock()
+        for fake, names in ((self.k, ('add_address', 'add_route')),
+                            (self.f, ('add_network',))):
+            for name in names:
+                wrapped = mock.Mock(side_effect=getattr(fake, name))
+                calls.attach_mock(wrapped, name)
+                setattr(fake, name, wrapped)
+        report = self._run()
+        self.assertEqual(
+            ['add_address'] * 3 + ['add_route'] * 2 + ['add_network'] * 3,
+            [call[0] for call in calls.mock_calls])
+        self.assertEqual(D.addresses, self.st.addresses)
+        self.assertEqual(D.routes, self.st.routes)
+        self.assertEqual(D.networks, self.st.networks)
+        self.assertEqual(8, len(report.added))
+        self.assertEqual(D.addresses, self.k.all_addresses)
+        self.assertEqual(D.routes, self.k.all_routes)
+        self.assertEqual(D.networks, self.f.all_networks)
+
+    def test_new_route_uses_add_route_not_replace(self):
+        self._run()
+        self.assertEqual([('add_route', R1), ('add_route', R2)],
+                         [w for w in self.k.writes if 'route' in w[0]])
+
+    def test_covered_network_not_announced(self):
+        self._use(fakes.FakeKernel(), fakes.FakeFrr({AGGREGATE}))
+        self._run()
+        self.assertEqual([('add_network', N4), ('add_network', N4B)],
+                         self.f.writes)
+        self.assertEqual({N4, N4B}, self.st.networks)
+
+    def test_own_network_withdrawn_when_covered_by_foreign_one(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        self.assertEqual(1, len(self._run(at=100).held))
+        self.assertEqual([], self._writes())
+        report = self._run(at=130)
+        self.assertEqual([('del_network', N6)], self._writes())
+        self.assertEqual([N6], report.deleted)
+        self.assertEqual({N4, N4B}, self.st.networks)
+
+    def test_preexisting_identical_object_is_not_owned(self):
+        self._use(fakes.FakeKernel({A4}, {R1}), fakes.FakeFrr({N4}))
+        self._run()
+        self.assertEqual(5, len(self._writes()))
+        self.assertEqual(
+            (D.addresses | D.routes | D.networks) - {A4, R1, N4},
+            self._owned())
+
+    def test_route_exists_is_conflict_and_not_owned(self):
+        # On a device the agent does not look at.
+        foreign = dataclasses.replace(R1, device='eth9')
+        self._use(fakes.FakeKernel(routes={foreign}), fakes.FakeFrr())
+        report = self._run()
+        self.assertEqual({R2}, self.st.routes)
+        self.assertEqual({foreign, R2}, self.k.all_routes)
+        self.assertEqual(1, len(report.conflicts))
+        self.assertIn(R1.dst, report.conflicts[0])
+        self.assertEqual([], report.errors)
+        self.assertEqual([('add_route', R1), ('add_route', R2)],
+                         self.k.writes[-2:])
+
+    def test_foreign_route_same_dst_other_nexthop_is_conflict(self):
+        k, f = today()
+        foreign = dataclasses.replace(R1, via=OTHER_VIA)
+        k.all_routes = {foreign, R2}
+        self._use(k, f)
+        report = self._run()
+        self.assertEqual([], self._writes())
+        self.assertEqual(1, len(report.conflicts))
+        self.assertIn(R1.dst, report.conflicts[0])
+        self.assertEqual(set(), self._owned())
+
+    def test_route_nexthop_change_replaces_owned_route(self):
+        self._converge()
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        self._run(dataclasses.replace(D, routes=frozenset({new, R2})))
+        self.assertEqual([('replace_route', new)], self._writes())
+        self.assertEqual({new, R2}, self.st.routes)
+        self.assertEqual({new, R2}, self.k.all_routes)
+
+    def test_refused_replace_is_conflict_and_keeps_ownership(self):
+        self._converge()
+        # Somebody took the route over.
+        self.k.owned_proto.discard(R1)
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        report = self._run(
+            dataclasses.replace(D, routes=frozenset({new, R2})))
+        self._assert_mentions(R1.dst, report.conflicts)
+        self.assertEqual({R1, R2}, self.st.routes)
+        self.assertEqual({R1, R2}, self.k.all_routes)
+
+    def test_nexthop_change_of_lost_route_leaves_one_owner(self):
+        # Else a restart without NB data could bring the old next hop back.
+        self._converge()
+        self.k.wipe()
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        self._run(dataclasses.replace(D, routes=frozenset({new, R2})))
+        self.assertEqual({new, R2}, self.st.routes)
+        self._clear_writes()
+        report = self._run(None, nb_synced=False)
+        self.assertEqual([], self._writes() + report.conflicts)
+
+    # Restoring
+
+    def test_owned_object_readded_when_removed_externally(self):
+        self._converge()
+        self.k.wipe()
+        self._run()
+        self.assertEqual(['add_address'] * 3 + ['add_route'] * 2,
+                         self._names())
+        self.assertEqual(8, len(self._owned()))
+
+    def test_owned_network_readded_after_frr_restart(self):
+        self._converge()
+        self.f.all_networks.clear()
+        self._run(frr_only=True)
+        self.assertEqual(D.networks, self.f.all_networks)
+        self.assertEqual(D.networks, self.st.networks)
+
+    def test_desired_none_only_restores_owned(self):
+        self.st.routes = {R1}
+        for synced in (False, True):
+            with self.subTest(nb_synced=synced):
+                self.k.wipe()
+                self._clear_writes()
+                report = self._run(None, nb_synced=synced, at=self.t + 3600)
+                self.assertEqual([('add_route', R1)], self._writes())
+                self.assertEqual({R1}, self._owned())
+                self.assertEqual({}, self.st.missing_since)
+                self.assertIsNone(report.desired)
+
+    # Deleting
+
+    def test_foreign_objects_never_deleted(self):
+        self._use(*today())
+        for t in (0, 31, 1000):
+            self._run(NOTHING, at=t)
+        self.assertEqual([], self._writes())
+
+    def test_no_delete_while_nb_unsynced(self):
+        self._converge()
+        for t in (0, 3600):
+            report = self._run(without(D, R1), at=t, nb_synced=False)
+            self.assertEqual([], self._writes() + report.deleted)
+        self.assertIn(R1, self.st.routes)
+        self.assertEqual({}, self.st.missing_since)
+
+    def test_delete_waits_for_hold_time(self):
+        self._converge()
+        desired = without(D, R1)
+        for t in (0, 29):
+            report = self._run(desired, at=t)
+            self._assert_mentions(repr(R1), report.held)
+            self.assertEqual([], self._writes())
+        report = self._run(desired, at=31)
+        self.assertEqual([('del_route', R1)], self._writes())
+        self.assertEqual([repr(R1)], report.deleted)
+        self.assertEqual([], report.held)
+        self.assertEqual({R2}, self.st.routes)
+        self.assertEqual({}, self.st.missing_since)
+
+    def test_reappearing_object_resets_hold(self):
+        self._converge()
+        desired = without(D, R1)
+        self._run(desired, at=0)
+        self._run(D, at=20)
+        self._run(desired, at=25)
+        report = self._run(desired, at=40)
+        self.assertEqual([], self._writes())
+        self._assert_mentions(repr(R1), report.held)
+
+    def test_bulk_delete_refused_then_executed_after_persist(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        for t in (31, 600, 630):
+            report = self._run(NOTHING, at=t)
+            self.assertEqual(8, len(report.refused))
+            self.assertEqual([], self._writes())
+        report = self._run(NOTHING, at=31 + 600)
+        self.assertEqual([], report.refused)
+        self.assertEqual(8, len(report.deleted))
+        self.assertEqual(set(), self._owned())
+        self.assertEqual(set(), self.k.all_addresses | self.k.all_routes |
+                         self.f.all_networks)
+
+    def test_small_bulk_allowed(self):
+        self._converge()
+        desired = without(D, R1, R2, N6)
+        self._run(desired, at=0)
+        report = self._run(desired, at=31)
+        self.assertEqual(3, len(report.deleted))
+        self.assertEqual([], report.refused)
+
+    def test_deleting_the_last_few_is_no_bulk(self):
+        # All that is owned, but not more than BULK_MIN.
+        self.st.routes = {R1, R2}
+        self.k.all_routes = {R1, R2}
+        self.k.owned_proto = {R1, R2}
+        self._run(NOTHING, at=0)
+        self.assertEqual(2, len(self._run(NOTHING, at=31).deleted))
+
+    def test_bulk_counter_resets_when_condition_clears(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self.assertEqual(31, self.st.bulk_since)
+        self._run(D, at=300)
+        self.assertIsNone(self.st.bulk_since)
+        self._run(NOTHING, at=310)
+        for t in (341, 700, 940):
+            self.assertEqual(8, len(self._run(NOTHING, at=t).refused))
+        self.assertEqual([], self._writes())
+
+    def test_frr_only_run_does_not_get_around_bulk_guard(self):
+        self._converge()
+        for t in (0, 15, 30, 45, 60):
+            report = self._run(NOTHING, at=t, frr_only=t % 60 != 0)
+            self.assertEqual([], self._writes())
+        self.assertEqual(8, len(report.refused))
+        self.assertEqual(30, self.st.bulk_since)
+
+    def test_frr_failure_does_not_get_around_bulk_guard(self):
+        self.st.networks = {N4, N4B, N6}
+        self.st.routes = {R1, R2}
+        self.k.all_routes = {R1, R2}
+        self.k.owned_proto = {R1, R2}
+        self.f.down = True
+        for t in (0, 31):
+            report = self._run(NOTHING, at=t)
+        self.assertEqual([], self._writes())
+        self.assertEqual(5, len(report.refused))
+
+    def test_delete_order_is_networks_routes_addresses(self):
+        self._converge()
+        writes = self.k.writes = self.f.writes = []
+        desired = without(D, A4, R1, N4)
+        self._run(desired, at=0)
+        self._run(desired, at=31)
+        self.assertEqual([('del_network', N4), ('del_route', R1),
+                          ('del_address', A4)], writes)
+
+    def test_adds_come_before_deletes(self):
+        self._converge()
+        desired = without(D, R1)
+        self._run(desired, at=0)
+        self.k.all_routes.discard(R2)
+        self.k.owned_proto.discard(R2)
+        self._run(desired, at=31)
+        self.assertEqual([('add_route', R2), ('del_route', R1)],
+                         self._writes())
+
+    def test_delete_not_confirmed_keeps_ownership_and_reports(self):
+        self._converge()
+        # No longer ours for the kernel, so del_route leaves it alone.
+        self.k.owned_proto.discard(R1)
+        self._run(without(D, R1), at=0)
+        report = self._run(without(D, R1), at=31)
+        self.assertEqual([('del_route', R1)], self._writes())
+        self.assertEqual([], report.deleted)
+        self.assertEqual(1, len(report.errors))
+        self.assertIn(repr(R1), report.errors[0])
+        self.assertIn('still present after delete', report.errors[0])
+        self.assertIn(R1, self.st.routes)
+
+    def test_delete_that_cannot_be_checked_keeps_ownership(self):
+        self._converge()
+        self._run(without(D, N4), at=0)
+        with mock.patch.object(self.f, 'networks', side_effect=[
+                set(D.networks), frr.FrrError('gone')]):
+            report = self._run(without(D, N4), at=31)
+        self.assertEqual([], report.deleted)
+        self.assertEqual(1, len(report.errors))
+        self.assertIn(N4, report.errors[0])
+        self.assertIn('cannot check', report.errors[0])
+        self.assertIn(N4, self.st.networks)
+
+    def test_refused_address_delete_keeps_ownership(self):
+        self._converge()
+        self.k.fail_writes = {'del_address'}
+        self._run(without(D, A4), at=0)
+        report = self._run(without(D, A4), at=31)
+        self.assertEqual([], report.deleted)
+        self.assertEqual(1, len(report.errors))
+        self.assertIn(repr(A4), report.errors[0])
+        self.assertIn(A4, self.st.addresses)
+        self.k.fail_writes = set()
+        self.assertEqual([repr(A4)], self._run(without(D, A4), at=60).deleted)
+
+    def test_unwanted_object_already_gone_is_forgotten_after_hold(self):
+        self._converge()
+        self.k.all_routes.discard(R1)
+        self._run(without(D, R1), at=0)
+        self.assertIn(R1, self.st.routes)
+        report = self._run(without(D, R1), at=31)
+        self.assertEqual([], self._writes() + report.deleted)
+        self.assertEqual({R2}, self.st.routes)
+
+    def test_object_on_unconfigured_device_left_alone(self):
+        self._converge()
+        for t in (0, 31):
+            report = self._run(NOTHING, at=t, devices={'br-other'})
+        # They do not count as deletes for the bulk guard either.
+        self.assertEqual(['del_network'] * 3, self._names())
+        self.assertEqual({}, self.st.missing_since)
+        self.assertEqual(D.addresses, self.st.addresses)
+        self.assertEqual(D.routes, self.st.routes)
+        self._assert_mentions(repr(A4), report.problems)
+
+    # Failures
+
+    def test_missing_device_reported_and_retried(self):
+        self.k.fail_devices = {DEVICE}
+        report = self._run()
+        self._assert_mentions(DEVICE, report.errors)
+        self.assertEqual([], self.k.writes)
+        self.assertEqual(D.networks, self._owned())
+        self.assertEqual(['networks'], list(report.actual))
+        self.k.fail_devices = set()
+        self.assertEqual([], self._run().errors)
+        self.assertEqual(8, len(self._owned()))
+
+    def test_missing_device_keeps_ownership(self):
+        self._converge()
+        self.k.fail_devices = {DEVICE}
+        for t in (0, 31):
+            self._run(without(D, R1), at=t)
+        self.assertEqual([], self._writes())
+        self.assertEqual(8, len(self._owned()))
+
+    def test_kernel_error_on_one_object_does_not_stop_others(self):
+        self.k.fail_writes = {'add_address'}
+        report = self._run()
+        self.assertEqual(3, len(report.errors))
+        self._assert_mentions(repr(A4), report.errors)
+        self.assertEqual(D.routes | D.networks, self._owned())
+
+    def test_frr_down_kernel_part_still_reconciled(self):
+        self.f.down = True
+        report = self._run()
+        self.assertEqual(D.addresses | D.routes, self._owned())
+        self._assert_mentions('frr', report.errors)
+        self.assertEqual([], self.f.writes)
+        self.assertEqual([], report.problems)
+        self.assertNotIn('networks', report.actual)
+        self.f.down = False
+        self._run()
+        self.assertEqual(D.networks, self.st.networks)
+
+    def test_frr_networks_error_means_no_frr_writes_and_keeps_timers(self):
+        self._converge()
+        self._run(without(D, N4), at=0)
+        self.assertEqual({repr(N4): 0}, self.st.missing_since)
+        self.f.all_networks.discard(N4B)
+        with mock.patch.object(self.f, 'networks',
+                               side_effect=frr.FrrError('no bgp')):
+            for desired in (without(D, N4), D, without(D, N4, N6)):
+                report = self._run(desired, at=self.t + 31)
+                self._assert_mentions('no bgp', report.errors)
+                self.assertEqual({repr(N4): 0}, self.st.missing_since)
+        self.assertEqual([], self._writes())
+        self.assertEqual(D.networks, self.st.networks)
+
+    # Reporting
+
+    def test_frr_only_touches_only_networks(self):
+        report = self._run(frr_only=True)
+        self.assertEqual([], self.k.writes)
+        self.assertEqual(D.networks, self._owned())
+        self.assertEqual(['networks'], list(report.actual))
+
+    def test_observe_writes_nothing_but_reports(self):
+        report = self._run(enforce=False)
+        self.assertEqual([], self._writes())
+        self.assertEqual(8, len(report.would_add))
+        self.assertEqual([], report.added)
+        self.assertEqual(set(), self._owned())
+        self.assertEqual(report.to_dict(), state.State.load(self.path).report)
+
+    def test_observe_does_not_touch_timers_or_ownership(self):
+        self._converge()
+        self._run(without(D, R1), at=10)
+        self.st.bulk_since = 5
+        before = copy.deepcopy((self.st.missing_since, self._owned()))
+        for desired in (NOTHING, D, None):
+            for t in (20, 1000):
+                report = self._run(desired, at=t, enforce=False)
+                self.assertEqual(8 if desired is NOTHING else 0,
+                                 len(report.would_delete))
+                self.assertEqual(before,
+                                 (self.st.missing_since, self._owned()))
+                self.assertEqual(5, self.st.bulk_since)
+        self.assertEqual([], self._writes())
+
+    def test_observe_reports_no_delete_while_nb_unsynced(self):
+        self._converge()
+        report = self._run(NOTHING, enforce=False, nb_synced=False)
+        self.assertEqual([], report.would_delete)
+
+    def test_tenant_route_outside_announced_aggregates_is_reported(self):
+        self._use(fakes.FakeKernel(), fakes.FakeFrr({N4, N4B, N6}))
+        report = self._run()
+        self.assertEqual(D.routes, self.k.all_routes)
+        self.assertEqual(2, len(report.problems))
+        self._assert_mentions(R1.dst, report.problems)
+        self._assert_mentions(R2.dst, report.problems)
+        self.assertEqual([], self.f.writes)
+
+    def test_problems_copied_into_report(self):
+        self._use(*today())
+        report = self._run(dataclasses.replace(D, problems=('b', 'a')))
+        self.assertEqual(['a', 'b'], report.problems)
+
+    def test_report_lists_desired_and_actual(self):
+        self._use(*today())
+        report = self._run()
+        self.assertEqual(sorted(D.networks), report.desired['networks'])
+        self.assertEqual(sorted(map(repr, D.routes)),
+                         report.desired['routes'])
+        self.assertEqual(sorted(map(repr, D.addresses)),
+                         report.actual['addresses'])
+        self.assertEqual(sorted([N4, N4B, AGGREGATE]),
+                         report.actual['networks'])
+        self.assertEqual(report.to_dict(),
+                         json.loads(json.dumps(report.to_dict())))
+
+    def test_state_saved_every_run(self):
+        for t, enforce in ((1, True), (2, False), (3, True)):
+            report = self._run(at=t, enforce=enforce)
+            loaded = state.State.load(self.path)
+            self.assertEqual(report.to_dict(), loaded.report)
+            self.assertEqual(t, loaded.report['time'])
+            self.assertEqual(self.st.routes, loaded.routes)
+
+    def test_state_load_error_reported_until_saved(self):
+        with open(self.path, 'w') as f:
+            f.write('garbage')
+        self._use(self.k, self.f, state.State.load(self.path))
+        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
+            for _ in range(2):
+                self._assert_mentions(self.path, self._run().errors)
+        self._assert_mentions(self.path, self._run().errors)
+        self.assertEqual([], self._run().errors)
+
+    def test_save_failure_is_reported_not_raised(self):
+        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
+            report = self._run()
+        self.assertEqual(1, len(report.errors))
+        self.assertIn('full', report.errors[0])
+        self.assertEqual(8, len(self._owned()))
+
+    def test_entry_logged_once_while_it_lasts(self):
+        logging.disable(logging.NOTSET)
+        self.k.fail_devices = {DEVICE}
+        with self.assertLogs(reconciler.LOG, 'ERROR') as logs:
+            self._run()
+            self._run()
+        self.assertEqual(1, len(logs.output))
+        self.assertIn(DEVICE, logs.output[0])
+
+    def test_restart_changes_nothing(self):
+        self._converge()
+        owned = self._owned()
+        self._use(self.k, self.f, state.State.load(self.path))
+        self._run(None, nb_synced=False)
+        self._run()
+        self.assertEqual([], self._writes())
+        self.assertEqual(owned, self._owned())
+
+    def test_hold_and_bulk_timers_survive_restart(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self._use(self.k, self.f, state.State.load(self.path))
+        self.assertEqual(8, len(self._run(NOTHING, at=630).refused))
+        self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
