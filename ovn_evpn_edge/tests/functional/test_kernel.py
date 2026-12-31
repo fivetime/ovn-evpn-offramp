@@ -1,0 +1,159 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Functional tests of the kernel backend.
+
+They change devices, addresses and routes, so they only run in a throwaway
+network namespace::
+
+    unshare -n python -m unittest ovn_evpn_edge.tests.functional.test_kernel
+"""
+
+import subprocess
+import unittest
+
+import pyroute2
+
+from ovn_evpn_edge import kernel
+from ovn_evpn_edge import model
+
+DEVICE = 'edge0'
+V4 = model.Address(DEVICE, '100.64.0.1/15')
+V6 = model.Address(DEVICE, '2001:db8:ef28:2a00:2:1:0:1/96')
+DST = '2001:db8:ef28:2a00:2:2:1:0/112'
+VIA = '2001:db8:ef28:2a00:2:1:0:1095'
+OTHER_VIA = '2001:db8:ef28:2a00:2:1:0:1096'
+ROUTE = model.Route(DST, VIA, DEVICE)
+
+
+def setUpModule():
+    """Skip everything unless this is a fresh network namespace.
+
+    This is what keeps the tests away from the network of the host.
+    """
+    with pyroute2.IPRoute() as ipr:
+        links = [link.get_attr('IFLA_IFNAME') for link in ipr.get_links()]
+        defaults = [r for r in ipr.get_default_routes(table=254)]
+    if links != ['lo'] or defaults:
+        raise unittest.SkipTest('not in a fresh network namespace, run the '
+                                'tests under "unshare -n"')
+
+
+class KernelTestCase(unittest.TestCase):
+
+    def setUp(self):
+        with pyroute2.IPRoute() as ipr:
+            ipr.link('set', index=ipr.link_lookup(ifname='lo')[0],
+                     state='up')
+            ipr.link('add', ifname=DEVICE, kind='dummy')
+            ipr.link('set', index=ipr.link_lookup(ifname=DEVICE)[0],
+                     state='up')
+        self.addCleanup(self._delete_device)
+        self.kernel = kernel.Kernel()
+
+    def _delete_device(self):
+        with pyroute2.IPRoute() as ipr:
+            ipr.link('del', index=ipr.link_lookup(ifname=DEVICE)[0])
+
+    def _ip(self, *args):
+        return subprocess.check_output(('ip',) + args, text=True)
+
+    def test_add_list_del_address_v4_v6(self):
+        self.kernel.add_address(V4)
+        self.kernel.add_address(V6)
+        self.assertEqual({V4, V6}, self.kernel.addresses(DEVICE))
+        self.kernel.del_address(V4)
+        self.assertEqual({V6}, self.kernel.addresses(DEVICE))
+        self.kernel.del_address(V6)
+        self.assertEqual(set(), self.kernel.addresses(DEVICE))
+
+    def test_add_address_twice_is_noop(self):
+        for address in (V4, V6, V4, V6):
+            self.kernel.add_address(address)
+        self.assertEqual({V4, V6}, self.kernel.addresses(DEVICE))
+
+    def test_del_missing_address_is_noop(self):
+        self.kernel.del_address(V4)
+        self.kernel.del_address(V6)
+        self.assertEqual(set(), self.kernel.addresses(DEVICE))
+
+    def test_address_listed_in_normal_form(self):
+        self.kernel.add_address(
+            model.Address(DEVICE, '2001:db8:EF28:2A00:2:1::1/96'))
+        self.assertEqual({V6}, self.kernel.addresses(DEVICE))
+
+    def test_link_local_not_listed(self):
+        self._ip('addr', 'add', '169.254.0.1/16', 'dev', DEVICE)
+        self._ip('addr', 'add', 'fe80::1234/64', 'dev', DEVICE)
+        self.assertEqual(set(), self.kernel.addresses(DEVICE))
+
+    def test_route_replace_list_del(self):
+        self.kernel.add_address(V4)
+        self.kernel.add_address(V6)
+        v4_route = model.Route('203.0.113.0/24', '100.64.0.2', DEVICE)
+        self.kernel.replace_route(ROUTE)
+        self.kernel.replace_route(v4_route)
+        self.assertEqual({ROUTE, v4_route}, self.kernel.routes(DEVICE))
+        self.kernel.del_route(ROUTE)
+        self.kernel.del_route(v4_route)
+        self.assertEqual(set(), self.kernel.routes(DEVICE))
+
+    def test_route_has_our_proto(self):
+        self.kernel.add_address(V6)
+        self.kernel.replace_route(ROUTE)
+        self.assertEqual(201, kernel.ROUTE_PROTO)
+        self.assertIn(DST, self._ip('-6', 'route', 'show', 'proto', '201'))
+
+    def test_replace_route_changes_nexthop(self):
+        self.kernel.add_address(V6)
+        self.kernel.replace_route(ROUTE)
+        self.kernel.replace_route(model.Route(DST, OTHER_VIA, DEVICE))
+        self.assertEqual({model.Route(DST, OTHER_VIA, DEVICE)},
+                         self.kernel.routes(DEVICE))
+        self.assertEqual(1, len(self._ip('-6', 'route', 'show',
+                                         DST).splitlines()))
+
+    def test_del_missing_route_is_noop(self):
+        self.kernel.del_route(ROUTE)
+        self.kernel.add_address(V6)
+        self.kernel.replace_route(ROUTE)
+        # Another next hop is another route: ours stays.
+        self.kernel.del_route(model.Route(DST, OTHER_VIA, DEVICE))
+        self.assertEqual({ROUTE}, self.kernel.routes(DEVICE))
+
+    def test_multipath_route_lists_every_next_hop(self):
+        self.kernel.add_address(V6)
+        self._ip('route', 'add', DST, 'nexthop', 'via', VIA, 'dev', DEVICE,
+                 'nexthop', 'via', OTHER_VIA, 'dev', DEVICE)
+        self.assertEqual({ROUTE, model.Route(DST, OTHER_VIA, DEVICE)},
+                         self.kernel.routes(DEVICE))
+
+    def test_connected_routes_not_listed(self):
+        self.kernel.add_address(V4)
+        self.kernel.add_address(V6)
+        self.assertIn('100.64.0.0/15', self._ip('route', 'show'))
+        self.assertEqual(set(), self.kernel.routes(DEVICE))
+
+    def test_missing_device_raises(self):
+        address = model.Address('nosuchdev', V4.cidr)
+        route = model.Route(DST, VIA, 'nosuchdev')
+        for method, arg in ((self.kernel.addresses, 'nosuchdev'),
+                            (self.kernel.routes, 'nosuchdev'),
+                            (self.kernel.add_address, address),
+                            (self.kernel.del_address, address),
+                            (self.kernel.replace_route, route),
+                            (self.kernel.del_route, route)):
+            with self.subTest(method=method.__name__):
+                self.assertRaises(kernel.DeviceNotFound, method, arg)
+
+
+if __name__ == '__main__':
+    unittest.main()
