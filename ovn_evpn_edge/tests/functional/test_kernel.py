@@ -91,7 +91,7 @@ class KernelTestCase(unittest.TestCase):
 
     def test_address_listed_in_normal_form(self):
         self.kernel.add_address(
-            model.Address(DEVICE, '2001:db8:EF28:2A00:2:1::1/96'))
+            model.Address(DEVICE, '2001:db8:ef28:2A00:2:1::1/96'))
         self.assertEqual({V6}, self.kernel.addresses(DEVICE))
 
     def test_link_local_not_listed(self):

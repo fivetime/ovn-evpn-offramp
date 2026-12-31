@@ -224,9 +224,9 @@ class TestComputeDesired(unittest.TestCase):
 
     def test_address_spellings_are_normalised(self):
         snap = edit_nexthops(nb_fixture.real_shape(), 'r2', V6GW,
-                             '2001:db8:EF28:2A00:2:1::1')
+                             '2001:db8:ef28:2A00:2:1::1')
         snap = edit_port(snap, 'lrp-r1-ext', '100.64.0.245/15',
-                         '2001:db8:EF28:2A00:0002:0001::1095/96')
+                         '2001:db8:ef28:2A00:0002:0001::1095/96')
         d = compute(snap)
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual({R1, R2}, d.routes)

@@ -50,13 +50,13 @@ class TestConfig(unittest.TestCase):
     def test_load_settings(self):
         conf = make_conf_from_text("""
 [edge]
-network_device_mappings = neutron-f7b9:br-ext
+network_device_mappings = neutron-ext:br-ext
 tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
 static_pools = 203.0.113.1/24:br-ext
 protected_prefixes = 10.0.0.0/8, fc00::/7
 """)
         s = config.load_settings(conf)
-        self.assertEqual({'neutron-f7b9': 'br-ext'}, s.mappings)
+        self.assertEqual({'neutron-ext': 'br-ext'}, s.mappings)
         self.assertEqual(
             (ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
             s.tenant_prefixes)
@@ -78,7 +78,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                 ('network_device_mappings', 'nodevice'),
                 ('network_device_mappings', ':br-ext'),
                 ('network_device_mappings', 'neutron-a:'),
-                ('tenant_prefixes', '2400::/200'),
+                ('tenant_prefixes', '2001:db8::/200'),
                 ('pool_prefixes', '203.0.113.1/24'),  # host bits set
                 ('protected_prefixes', 'garbage'),
                 ('static_pools', '203.0.113.1/24'),  # device missing
