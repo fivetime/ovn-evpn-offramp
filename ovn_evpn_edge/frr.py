@@ -1,0 +1,120 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Read and change the BGP ``network`` statements of FRR through vtysh.
+
+Only the running configuration is changed, never the saved one: what FRR
+forgets on a restart has to be added again by the caller.
+"""
+
+import ipaddress
+import re
+import subprocess
+
+TIMEOUT = 10
+
+_UNICAST = ('address-family ipv4 unicast', 'address-family ipv6 unicast')
+# FRR appends "as-notation" to the line when it is set for the instance;
+# "vrf <name>" or "view <name>" would make it a non-default instance.
+_ROUTER_BGP = re.compile(r'router bgp (\S+)(?: as-notation \S+)?\s*')
+
+
+class FrrError(Exception):
+    """vtysh could not be run or did not accept a command."""
+
+
+def _normalise(prefix):
+    # An IPv6 zone ID may contain anything, including a newline.
+    if '%' in prefix:
+        raise ValueError('zone ID in prefix %r' % prefix)
+    return str(ipaddress.ip_network(prefix, strict=False))
+
+
+def parse_networks(running_config, bgp_as):
+    """Return the unicast networks of the default VRF BGP instance."""
+    # asplain, or asdot if FRR is told to print AS numbers that way
+    names = {str(bgp_as), '%d.%d' % (bgp_as >> 16, bgp_as & 0xffff)}
+    networks = set()
+    in_router = in_unicast = False
+    for line in running_config.splitlines():
+        words = line.split()
+        if not line[:1].isspace():
+            match = _ROUTER_BGP.fullmatch(line)
+            in_router = bool(match) and match.group(1) in names
+            in_unicast = False
+        elif not in_router or not words:
+            continue
+        elif words[0] == 'address-family':
+            in_unicast = ' '.join(words) in _UNICAST
+        elif words[0] == 'exit-address-family':
+            in_unicast = False
+        elif in_unicast and words[0] == 'network' and len(words) > 1:
+            try:
+                networks.add(_normalise(words[1]))
+            except ValueError:
+                pass
+    return networks
+
+
+def _run(argv):
+    return subprocess.run(argv, check=True, capture_output=True, text=True,
+                          errors='replace', timeout=TIMEOUT).stdout
+
+
+class Frr:
+    """The default VRF BGP instance ``bgp_as`` of the local FRR.
+
+    ``run`` takes the vtysh argument vector and returns its standard output.
+    Every method raises FrrError on failure.
+    """
+
+    def __init__(self, bgp_as, run=_run):
+        self.bgp_as = bgp_as
+        self._run = run
+
+    def networks(self):
+        return parse_networks(self._vtysh('show running-config'), self.bgp_as)
+
+    def add_network(self, prefix):
+        self._configure('network', prefix)
+
+    def del_network(self, prefix):
+        self._configure('no network', prefix)
+
+    def _configure(self, command, prefix):
+        # The prefix ends up in a vtysh command line.
+        try:
+            prefix = _normalise(prefix)
+        except ValueError as e:
+            raise FrrError('invalid prefix: %s' % e) from e
+        family = 'ipv6' if ':' in prefix else 'ipv4'
+        output = self._vtysh('configure terminal',
+                             'router bgp %d' % self.bgp_as,
+                             'address-family %s unicast' % family,
+                             '%s %s' % (command, prefix))
+        # vtysh often exits with status 0 after rejecting a command.
+        errors = [line for line in output.splitlines()
+                  if line.lstrip().startswith('%')]
+        if errors:
+            raise FrrError('vtysh rejected "%s %s": %s'
+                           % (command, prefix, '; '.join(errors)))
+
+    def _vtysh(self, *commands):
+        argv = ['vtysh']
+        for command in commands:
+            argv += ['-c', command]
+        try:
+            return self._run(argv)
+        except subprocess.CalledProcessError as e:
+            output = ' '.join(filter(None, (e.output, e.stderr))).strip()
+            raise FrrError('%s: %s' % (e, output)) from e
+        except (OSError, subprocess.SubprocessError) as e:
+            raise FrrError('cannot run vtysh: %s' % e) from e
