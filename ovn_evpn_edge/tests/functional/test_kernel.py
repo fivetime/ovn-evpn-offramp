@@ -17,10 +17,13 @@ network namespace::
     unshare -n python -m unittest ovn_evpn_edge.tests.functional.test_kernel
 """
 
+import errno
 import subprocess
 import unittest
+from unittest import mock
 
 import pyroute2
+from pyroute2.netlink.exceptions import NetlinkError
 
 from ovn_evpn_edge import kernel
 from ovn_evpn_edge import model
@@ -136,6 +139,80 @@ class KernelTestCase(unittest.TestCase):
         self.assertEqual({ROUTE, model.Route(DST, OTHER_VIA, DEVICE)},
                          self.kernel.routes(DEVICE))
 
+    def _show(self, dst):
+        return self._ip('-d', '-6' if ':' in dst else '-4', 'route', 'show',
+                        dst)
+
+    def _assert_add_refused(self, route):
+        before = self._show(route.dst)
+        self.assertRaises(kernel.RouteExists, self.kernel.add_route, route)
+        self.assertEqual(before, self._show(route.dst))
+
+    def _v4_and_v6_routes(self):
+        self.kernel.add_address(V4)
+        self.kernel.add_address(V6)
+        return (ROUTE,
+                model.Route('203.0.113.0/24', '100.64.0.2', DEVICE))
+
+    def test_add_route_twice_is_noop(self):
+        routes = self._v4_and_v6_routes()
+        for route in routes + routes:
+            self.kernel.add_route(route)
+        self.assertEqual(set(routes), self.kernel.routes(DEVICE))
+        for route in routes:
+            self.assertIn('proto 201', self._show(route.dst))
+
+    def test_add_route_refuses_when_other_nexthop_exists(self):
+        v6, v4 = self._v4_and_v6_routes()
+        for route, other in ((v6, OTHER_VIA), (v4, '100.64.0.3')):
+            self.kernel.add_route(route)
+            self._assert_add_refused(model.Route(route.dst, other, DEVICE))
+
+    def test_add_route_refuses_blackhole_or_other_device_route(self):
+        v6, v4 = self._v4_and_v6_routes()
+        with pyroute2.IPRoute() as ipr:
+            ipr.link('add', ifname='edge1', kind='dummy')
+            ipr.link('set', index=ipr.link_lookup(ifname='edge1')[0],
+                     state='up')
+        self.addCleanup(self._ip, 'link', 'del', 'edge1')
+        self._ip('addr', 'add', '2001:db8::1/64', 'dev', 'edge1')
+        self._ip('addr', 'add', '192.0.2.1/24', 'dev', 'edge1')
+        for route, other in ((v6, '2001:db8::2'), (v4, '192.0.2.2')):
+            for existing in (('blackhole', route.dst),
+                             (route.dst, 'via', other, 'dev', 'edge1'),
+                             (route.dst, 'dev', DEVICE)):
+                with self.subTest(existing=existing):
+                    self._ip('route', 'add', *existing)
+                    self._assert_add_refused(route)
+                    self._ip('route', 'del', *existing)
+        # The blackhole route outlives the dummy devices.
+        self._ip('route', 'add', 'blackhole', DST)
+        self.addCleanup(self._ip, 'route', 'del', 'blackhole', DST)
+        self._assert_add_refused(v6)
+
+    def test_netlink_errors_surface_as_kernel_error(self):
+        unreachable = model.Route(DST, '2001:db8::2', DEVICE)
+        for method in (self.kernel.add_route, self.kernel.replace_route):
+            with self.subTest(method=method.__name__):
+                self.assertRaisesRegex(kernel.KernelError, DEVICE, method,
+                                       unreachable)
+        error = NetlinkError(errno.EPERM)
+        for name, method, arg in (
+                ('get_addr', self.kernel.addresses, DEVICE),
+                ('get_routes', self.kernel.routes, DEVICE),
+                ('link_lookup', self.kernel.routes, DEVICE),
+                ('addr', self.kernel.add_address, V4),
+                ('addr', self.kernel.del_address, V4),
+                ('route', self.kernel.add_route, ROUTE),
+                ('route', self.kernel.replace_route, ROUTE),
+                ('route', self.kernel.del_route, ROUTE)):
+            with self.subTest(method=method.__name__, failing=name):
+                # create: pyroute2 resolves some of them in __getattr__.
+                with mock.patch.object(pyroute2.IPRoute, name, create=True,
+                                       side_effect=error) as failing:
+                    self.assertRaises(kernel.KernelError, method, arg)
+                failing.assert_called()
+
     def test_connected_routes_not_listed(self):
         self.kernel.add_address(V4)
         self.kernel.add_address(V6)
@@ -145,7 +222,10 @@ class KernelTestCase(unittest.TestCase):
     def test_missing_device_raises(self):
         address = model.Address('nosuchdev', V4.cidr)
         route = model.Route(DST, VIA, 'nosuchdev')
-        for method, arg in ((self.kernel.addresses, 'nosuchdev'),
+        self.assertTrue(issubclass(kernel.DeviceNotFound,
+                                   kernel.KernelError))
+        for method, arg in ((self.kernel.add_route, route),
+                            (self.kernel.addresses, 'nosuchdev'),
                             (self.kernel.routes, 'nosuchdev'),
                             (self.kernel.add_address, address),
                             (self.kernel.del_address, address),
