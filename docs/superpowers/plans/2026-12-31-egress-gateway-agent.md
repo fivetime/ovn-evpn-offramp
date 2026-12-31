@@ -381,6 +381,7 @@ def test_run_failure_raises_frr_error(self):     # run raises CalledProcessError
 - 路由目的网段相同、下一跳不同:旧的那条是自己登记的 → `replace_route` 并更新登记;不是自己的 → 不动,记入 `conflicts`。
 - `desired is None`(NB 状态未知):只把自己登记的、实际缺失的对象补回,不删除、不新增登记之外的东西。
 - 删除保护依次判断:`nb_synced` 为假 → 一律不删;对象首次缺席时记 `missing_since`,不满 `hold_time` → 记入 `held`;一轮里到期可删的对象数 > `max(BULK_MIN, 已登记总数 / 2)` → 整轮不删,记入 `refused`,首次出现时记 `bulk_since`,连续满 `BULK_PERSIST` 秒才执行;对象重新出现在应有状态里 → 清掉它的 `missing_since`;不再超限 → 清 `bulk_since`。
+- 应有的租户路由,其目的网段不被 FRR 里任何一条 `network`(不论是谁的)覆盖 → 路由照加,另在 `problems` 里记一条"公网回程没有宣告",不自动加宣告(设计第 8 节)。FRR 不可用时不做这项检查。
 - `enforce` 为假:不调用任何写方法,不改归属和计时,只填 `would_add` / `would_delete`。
 - `frr_only` 为真:只做宣告部分。
 - 某个设备抛 `DeviceNotFound`、FRR 抛 `FrrError`:记入 `errors`,跳过那一部分,其余照常;不因此改动归属。
@@ -418,6 +419,7 @@ def test_missing_device_reported_and_retried(self):      # fail_devices={'br-ext
 def test_frr_down_kernel_part_still_reconciled(self):    # f.down=True -> addresses/routes added, errors mention frr, networks not owned; f.down=False -> added next run
 def test_frr_only_touches_only_networks(self):
 def test_delete_order_is_networks_routes_addresses(self):
+def test_tenant_route_outside_announced_aggregates_is_reported(self):   # drop the v6 /80 from FakeFrr -> routes still added, problems mention both dsts, no network added for them
 def test_problems_copied_into_report(self):
 def test_state_saved_every_run(self):
 def test_restart_changes_nothing(self):
@@ -425,7 +427,7 @@ def test_restart_changes_nothing(self):
     # clear k.writes/f.writes; run again -> no writes, ownership identical
 ```
 
-- [ ] **Step 2: 运行,确认失败** → **Step 3: 实现** → **Step 4: 确认 23 个通过;flake8** → **Step 5: 提交**(`reconciler: add first, delete only what we own, with hold, bulk and unsynced guards`)
+- [ ] **Step 2: 运行,确认失败** → **Step 3: 实现** → **Step 4: 确认 24 个通过;flake8** → **Step 5: 提交**(`reconciler: add first, delete only what we own, with hold, bulk and unsynced guards`)
 
 ---
 
