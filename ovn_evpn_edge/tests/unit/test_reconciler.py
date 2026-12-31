@@ -36,6 +36,7 @@ N6 = '2001:db8:ef28:2a00:2:1::/96'
 AGGREGATE = '2001:db8:ef28:2a00:2::/80'
 
 A4 = model.Address(DEVICE, '100.64.0.1/15')
+A6 = model.Address(DEVICE, nb_fixture.V6GW + '/96')
 R1, R2 = sorted(D.routes, key=repr)
 OTHER_VIA = '2001:db8:ef28:2a00:2:1:0:9999'
 
@@ -81,6 +82,15 @@ class TestReconciler(unittest.TestCase):
                 'hold_time': 30}
         args.update(kwargs)
         return self.r.run(desired, **args)
+
+    def _run_through(self, desired, start, end, **kwargs):
+        """Run every minute from start on and at end; return the last."""
+        for t in [*range(start, end, 60), end]:
+            report = self._run(desired, at=t, **kwargs)
+        return report
+
+    def _restart(self):
+        self._use(self.k, self.f, state.State.load(self.path))
 
     def _converge(self):
         """Let the agent add everything itself, then forget the writes."""
@@ -292,8 +302,8 @@ class TestReconciler(unittest.TestCase):
     def test_bulk_delete_refused_then_executed_after_persist(self):
         self._converge()
         self._run(NOTHING, at=0)
-        for t in (31, 600, 630):
-            report = self._run(NOTHING, at=t)
+        for start, end in ((31, 600), (601, 630)):
+            report = self._run_through(NOTHING, start, end)
             self.assertEqual(8, len(report.refused))
             self.assertEqual([], self._writes())
         report = self._run(NOTHING, at=31 + 600)
@@ -324,11 +334,11 @@ class TestReconciler(unittest.TestCase):
         self._run(NOTHING, at=0)
         self._run(NOTHING, at=31)
         self.assertEqual(31, self.st.bulk_since)
-        self._run(D, at=300)
+        self._run_through(D, 90, 300)
         self.assertIsNone(self.st.bulk_since)
         self._run(NOTHING, at=310)
-        for t in (341, 700, 940):
-            self.assertEqual(8, len(self._run(NOTHING, at=t).refused))
+        report = self._run_through(NOTHING, 341, 940)
+        self.assertEqual(8, len(report.refused))
         self.assertEqual([], self._writes())
 
     def test_frr_only_run_does_not_get_around_bulk_guard(self):
@@ -562,34 +572,212 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual([], self._run().errors)
 
     def test_save_failure_is_reported_not_raised(self):
-        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
-            report = self._run()
-        self.assertEqual(1, len(report.errors))
-        self.assertIn('full', report.errors[0])
-        self.assertEqual(8, len(self._owned()))
+        for error in (OSError('full'), TypeError('full'), ValueError('full')):
+            with self.subTest(error), mock.patch.object(
+                    self.st, 'save', side_effect=error):
+                report = self._run()
+                self.assertEqual(1, len(report.errors))
+                self.assertIn('full', report.errors[0])
+                self.assertEqual(8, len(self._owned()))
 
     def test_entry_logged_once_while_it_lasts(self):
         logging.disable(logging.NOTSET)
         self.k.fail_devices = {DEVICE}
         with self.assertLogs(reconciler.LOG, 'ERROR') as logs:
-            self._run()
-            self._run()
+            for _ in range(3):
+                self._run()
+                self._run(frr_only=True)
         self.assertEqual(1, len(logs.output))
         self.assertIn(DEVICE, logs.output[0])
 
     def test_restart_changes_nothing(self):
         self._converge()
         owned = self._owned()
-        self._use(self.k, self.f, state.State.load(self.path))
+        self._restart()
         self._run(None, nb_synced=False)
         self._run()
         self.assertEqual([], self._writes())
         self.assertEqual(owned, self._owned())
 
-    def test_hold_and_bulk_timers_survive_restart(self):
+    # Timers only count time in which the guards were evaluated
+
+    def _assert_starts_over(self, at):
+        """The first bad run must hold everything, the next refuse it."""
+        report = self._run(NOTHING, at=at)
+        self.assertEqual(8, len(report.held))
+        report = self._run(NOTHING, at=at + 31)
+        self.assertEqual(8, len(report.refused))
+        self.assertEqual(at + 31, self.st.bulk_since)
+        self.assertEqual([], self._writes())
+
+    def test_quick_restart_keeps_timers(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run_through(NOTHING, 31, 460)
+        self._restart()
+        self._run(None, at=461, nb_synced=False)
+        self.assertEqual(8, len(self._run(NOTHING, at=630).refused))
+        self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
+
+    def test_long_stop_restarts_timers(self):
         self._converge()
         self._run(NOTHING, at=0)
         self._run(NOTHING, at=31)
-        self._use(self.k, self.f, state.State.load(self.path))
-        self.assertEqual(8, len(self._run(NOTHING, at=630).refused))
-        self.assertEqual(8, len(self._run(NOTHING, at=631).deleted))
+        self._restart()
+        self._assert_starts_over(31 + reconciler.GUARD_GAP + 1)
+
+    def test_long_unsynced_period_restarts_timers(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self._run_through(D, 60, 3540, nb_synced=False)
+        self.assertEqual(31, self.st.guard_checked)
+        self._assert_starts_over(3600)
+
+    def test_long_observe_period_restarts_timers(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        self._run(NOTHING, at=31)
+        self._run_through(D, 60, 86400, enforce=False)
+        self.assertEqual(31, self.st.guard_checked)
+        self._assert_starts_over(86460)
+
+    def test_observe_period_restarts_hold_of_one_object(self):
+        self._converge()
+        self._run(without(D, R1), at=0)
+        self._run_through(D, 60, 3600, enforce=False)
+        report = self._run(without(D, R1), at=3660)
+        self.assertEqual([], self._writes())
+        self._assert_mentions(repr(R1), report.held)
+
+    def test_gap_restarts_bulk_timer_while_frr_is_down(self):
+        # Unwanted networks then count at once, without a hold.
+        self.st.networks = {N4, N4B, N6, '192.0.2.0/24'}
+        self.f.down = True
+        self._run(NOTHING, at=0)
+        self.assertEqual(0, self.st.bulk_since)
+        self.assertEqual(4, len(self._run(NOTHING, at=1000).refused))
+        self.assertEqual(1000, self.st.bulk_since)
+
+    def test_frr_only_run_evaluates_guards(self):
+        self._converge()
+        self._run(without(D, R1), at=0)
+        for t in range(15, 601, 15):
+            self._run(without(D, R1), at=t, frr_only=True)
+        self.assertEqual(600, self.st.guard_checked)
+        self.assertEqual({repr(R1): 0}, self.st.missing_since)
+
+    # A replacement that fails or is blocked
+
+    def test_owned_route_kept_while_replacement_fails(self):
+        self._converge()
+        self.k.fail_writes = {'replace_route'}
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        for t in (0, 31, 62):
+            report = self._run(desired, at=t)
+            self.assertEqual({R1, R2}, self.k.all_routes)
+            self._assert_mentions(repr(R1), report.held)
+        self._assert_mentions(repr(new), report.held)
+        self.assertEqual({repr(R1): 0}, self.st.missing_since)
+        self.k.fail_writes = set()
+        self._run(desired, at=93)
+        self.assertEqual({new, R2}, self.k.all_routes)
+        self.assertEqual({}, self.st.missing_since)
+
+    def test_owned_route_kept_while_new_device_is_missing(self):
+        self._converge()
+        self.k.fail_devices = {'br-new'}
+        new = dataclasses.replace(R1, device='br-new')
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        for t in (0, 31):
+            report = self._run(desired, at=t, devices={DEVICE, 'br-new'})
+        self.assertEqual({R1, R2}, self.k.all_routes)
+        self._assert_mentions(repr(R1), report.held)
+
+    def test_owned_address_kept_while_replacement_fails(self):
+        self._converge()
+        self.k.fail_writes = {'add_address'}
+        new = model.Address(DEVICE, '100.64.0.1/16')
+        desired = dataclasses.replace(
+            D, addresses=D.addresses - {A4} | {new})
+        for t in (0, 31):
+            report = self._run(desired, at=t)
+            self.assertEqual(D.addresses, self.k.all_addresses)
+            self._assert_mentions(repr(A4), report.held)
+        self.k.fail_writes = set()
+        self._run(desired, at=62)
+        self.assertEqual(desired.addresses, self.k.all_addresses)
+
+    def test_route_moves_to_other_device_in_one_run(self):
+        self._converge()
+        new = dataclasses.replace(R1, device='br-new')
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        devices = {DEVICE, 'br-new'}
+        self.assertEqual(
+            1, len(self._run(desired, at=0, devices=devices).conflicts))
+        report = self._run(desired, at=31, devices=devices)
+        self.assertEqual([('del_route', R1), ('add_route', new)],
+                         self._writes())
+        self.assertEqual([], report.conflicts + report.errors + report.held)
+        self.assertEqual({new, R2}, self.st.routes)
+
+    def test_ipv6_prefix_length_changes_in_one_run(self):
+        self._converge()
+        new = model.Address(DEVICE, nb_fixture.V6GW + '/64')
+        desired = dataclasses.replace(
+            D, addresses=D.addresses - {A6} | {new})
+        self.assertEqual(1, len(self._run(desired, at=0).errors))
+        self._clear_writes()
+        report = self._run(desired, at=31)
+        self.assertEqual([('add_address', new), ('del_address', A6),
+                          ('add_address', new)], self._writes())
+        self.assertEqual([], report.errors)
+        self.assertEqual(desired.addresses, self.st.addresses)
+
+    def test_no_second_add_without_kernel_delete(self):
+        self._converge()
+        self.f.all_networks.discard(N4B)
+        self._run(without(D, N4), at=0)
+        self.k.wipe()
+        self.k.fail_writes = {'add_address'}
+        self._clear_writes()
+        report = self._run(without(D, N4), at=31)
+        self.assertEqual([N4], report.deleted)
+        self.assertEqual(3, self._names().count('add_address'))
+
+    def test_no_frr_write_after_failed_check(self):
+        self._converge()
+        self._run(without(D, N4, R1), at=0)
+        self.f.all_networks.discard(N4B)
+        listing = set(self.f.all_networks)
+        with mock.patch.object(self.f, 'networks', side_effect=[
+                listing, frr.FrrError('gone')]), \
+                mock.patch.object(self.f, 'add_network',
+                                  side_effect=frr.FrrError('no')) as add:
+            report = self._run(without(D, N4, R1), at=31)
+        self.assertEqual([repr(R1)], report.deleted)
+        self.assertEqual(1, add.call_count)
+
+    def test_objects_already_gone_count_for_bulk_guard(self):
+        self._converge()
+        self.k.wipe()
+        self._run(NOTHING, at=0)
+        report = self._run_through(NOTHING, 31, 630)
+        self.assertEqual(8, len(report.refused))
+        self.assertEqual(D.networks, self.f.all_networks)
+        report = self._run(NOTHING, at=631)
+        self.assertEqual(sorted(D.networks), report.deleted)
+        self.assertEqual(set(), self._owned())
+
+    def test_frr_only_run_keeps_last_full_report(self):
+        first = self._run(at=1, frr_only=True)
+        self.assertEqual({'frr_check': first.to_dict()}, self.st.report)
+        full = self._run(at=2)
+        self.assertEqual(full.to_dict(), self.st.report)
+        for t in (3, 4):
+            check = self._run(at=t, frr_only=True)
+            self.assertEqual({**full.to_dict(), 'frr_check': check.to_dict()},
+                             state.State.load(self.path).report)
+        full = self._run(at=5)
+        self.assertEqual(full.to_dict(), state.State.load(self.path).report)

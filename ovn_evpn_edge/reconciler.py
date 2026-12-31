@@ -17,7 +17,11 @@ the agent is ever deleted, and only if all of these agree:
 * the OVN NB database is synchronised;
 * the object has been unwanted for the hold time;
 * it is not one of suspiciously many deletes at once, unless that has been so
-  for BULK_PERSIST seconds.
+  for BULK_PERSIST seconds;
+* what replaces it, if anything does, is installed.
+
+Only time in which the guards were evaluated counts for the two timers: after
+a gap of more than GUARD_GAP seconds they start over.
 """
 
 import dataclasses
@@ -34,6 +38,9 @@ LOG = logging.getLogger(__name__)
 # refused until they have been due for BULK_PERSIST seconds.
 BULK_MIN = 3
 BULK_PERSIST = 600
+# Seconds between two runs that evaluate the delete guards, after which
+# nothing is known about the time in between.
+GUARD_GAP = 180
 
 # In the order of adding; deletes go the other way round. These are also the
 # names of the attributes of State and Desired.
@@ -113,6 +120,9 @@ class _Actual:
     def set_part(self, kind, scope, objects):
         self._parts[kind, scope] = set(objects)
 
+    def drop_part(self, kind, scope):
+        del self._parts[kind, scope]
+
     def listed(self, kind, obj):
         return (kind, _scope(obj)) in self._parts
 
@@ -146,11 +156,17 @@ class Reconciler:
         self._list = {'addresses': kernel.addresses,
                       'routes': kernel.routes,
                       'networks': lambda _: frr.networks()}
-        self._logged = {}
+        # Per value of frr_only, as such a run does not see everything.
+        self._logged = {False: {}, True: {}}
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
             frr_only=False):
         """Reconcile once and save the state file.
+
+        Errors of the kernel, of FRR and of saving the state are reported,
+        not raised. Any other exception propagates, and the state is then not
+        saved. The caller must keep the same State object, which knows what
+        was added so far, and run again.
 
         :param desired: the Desired state, or None if it is not known yet;
                         then what the agent owns is restored and nothing else
@@ -161,7 +177,8 @@ class Reconciler:
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
         :param frr_only: leave the kernel alone, only look at the networks.
-        :returns: a Report, which is also in the state file.
+        :returns: a Report. The state file has that of the last full run,
+                  and under 'frr_check' that of a later frr_only run.
         """
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
@@ -181,25 +198,31 @@ class Reconciler:
         wanted = self._wanted(desired, actual)
         self._report_unconfigured(wanted, devices, report)
 
-        self._add_missing(wanted, actual, enforce, report)
+        failed = self._add_missing(wanted, actual, enforce, report)
         if desired is not None and nb_synced:
             unwanted = [(kind, obj) for kind in reversed(_KINDS)
                         for obj in sorted(self._owned(kind) - wanted[kind],
                                           key=repr)
                         if self._configured(obj, devices)]
             if enforce:
-                self._delete_unwanted(unwanted, actual, devices, hold_time,
-                                      report)
+                self._start_guards(report.time)
+                if self._delete_unwanted(unwanted, wanted, actual, devices,
+                                         hold_time, report):
+                    # What was in the way of an addition may be gone.
+                    failed = self._add_missing(wanted, actual, enforce,
+                                               report)
             else:
                 report.would_delete.extend(
                     _text(obj) for kind, obj in unwanted
                     if actual.has(kind, obj))
+        report.conflicts.extend(failed.conflicts)
+        report.errors.extend(failed.errors)
         if enforce:
             self._forget_stale_timers()
         if desired is not None:
             self._report_unannounced(desired, actual, report)
 
-        self._finish(report)
+        self._finish(report, frr_only)
         return report
 
     def _owned(self, kind):
@@ -265,20 +288,28 @@ class Reconciler:
     # Adding
 
     def _add_missing(self, wanted, actual, enforce, report):
+        """Add what is wanted and not there.
+
+        :returns: a Report with only the conflicts and errors, so that those
+                  of a first attempt can be dropped for those of a second.
+        """
+        # The other lists are shared with the report.
+        attempt = dataclasses.replace(report, conflicts=[], errors=[])
         for kind in _KINDS:
             for obj in sorted(wanted[kind], key=repr):
                 if not actual.listed(kind, obj):
                     continue
                 if kind == 'routes':
-                    self._add_route(obj, actual, enforce, report)
+                    self._add_route(obj, actual, enforce, attempt)
                 elif actual.has(kind, obj):
                     continue
                 elif not enforce:
-                    report.would_add.append(_text(obj))
+                    attempt.would_add.append(_text(obj))
                 else:
                     add = (self.kernel.add_address if kind == 'addresses'
                            else self.frr.add_network)
-                    self._add(add, kind, obj, actual, report)
+                    self._add(add, kind, obj, actual, attempt)
+        return attempt
 
     def _add_route(self, route, actual, enforce, report):
         others = {other for other in actual.objects('routes')
@@ -325,23 +356,30 @@ class Reconciler:
 
     # Deleting
 
-    def _delete_unwanted(self, unwanted, actual, devices, hold_time, report):
+    def _start_guards(self, now):
+        """Start the timers over if the guards were not evaluated lately."""
+        checked = self.state.guard_checked
+        if checked is None or not now - checked <= GUARD_GAP:
+            self.state.missing_since.clear()
+            self.state.bulk_since = None
+        self.state.guard_checked = now
+
+    def _delete_unwanted(self, unwanted, wanted, actual, devices, hold_time,
+                         report):
         """Delete the unwanted objects the guards let through.
 
         :param unwanted: (kind, object) pairs of what we own, in the order of
                          deletion.
+        :returns: whether something is gone from the kernel.
         """
         due = self._due(unwanted, actual, hold_time, report)
         # Objects on unconfigured devices cannot be deleted: leave them out.
         total = sum(self._configured(obj, devices)
                     for kind in _KINDS for obj in self._owned(kind))
-        for kind, obj in list(due):
-            if actual.listed(kind, obj) and not actual.has(kind, obj):
-                LOG.info('%s: not wanted and already gone', _text(obj))
-                self._owned(kind).discard(obj)
-                due.remove((kind, obj))
+        # What is already gone counts as well: that so much is unwanted is
+        # what makes the desired state suspicious.
         if self._refuse_bulk(due, total, report):
-            return
+            return False
 
         delete = {'addresses': self.kernel.del_address,
                   'routes': self.kernel.del_route,
@@ -350,13 +388,55 @@ class Reconciler:
         for kind, obj in due:
             if not actual.listed(kind, obj):
                 continue
+            if not actual.has(kind, obj):
+                LOG.info('%s: not wanted and already gone', _text(obj))
+                self._owned(kind).discard(obj)
+                continue
+            awaited = self._awaited_replacement(kind, obj, wanted, actual)
+            if awaited is not None:
+                report.held.append('%s: kept until its replacement is '
+                                   'installed: %s' % (_text(obj),
+                                                      _text(awaited)))
+                continue
             try:
                 delete[kind](obj)
             except _BACKEND_ERRORS as e:
                 report.errors.append('%s: %s' % (_text(obj), e))
             else:
                 deleted.append((kind, obj))
-        self._confirm_deleted(deleted, actual, report)
+        return self._confirm_deleted(deleted, actual, report)
+
+    @staticmethod
+    def _awaited_replacement(kind, obj, wanted, actual):
+        """Return what is to replace an unwanted object but is not there.
+
+        That is a route to the same destination, or the same IP address on
+        the same device. None if there is no such object, and also if it is
+        the unwanted object itself that is in its way.
+        """
+        if kind == 'networks':
+            return None
+        for new in wanted[kind] - {obj}:
+            if actual.has(kind, new):
+                continue
+            if kind == 'routes':
+                if new.dst != obj.dst:
+                    continue
+                # A route on another device cannot be replaced in place.
+                others = {route for route in actual.objects('routes')
+                          if route.dst == obj.dst}
+                in_the_way = new.device != obj.device and others == {obj}
+            else:
+                ip = ipaddress.ip_interface(obj.cidr).ip
+                if (new.device != obj.device or
+                        ipaddress.ip_interface(new.cidr).ip != ip):
+                    continue
+                # The kernel takes an IPv6 address once, whatever the prefix
+                # length, but an IPv4 address once for each length.
+                in_the_way = ip.version == 6
+            if not (in_the_way and actual.listed(kind, new)):
+                return new
+        return None
 
     def _due(self, unwanted, actual, hold_time, report):
         """Update the hold timers and return what has passed the hold time.
@@ -407,14 +487,20 @@ class Reconciler:
         return True
 
     def _confirm_deleted(self, deleted, actual, report):
-        """Look again and give up the ownership of what is really gone."""
+        """Look again and give up the ownership of what is really gone.
+
+        :returns: whether something is gone from the kernel.
+        """
         failures = {}
+        kernel_changed = False
         for part in {(kind, _scope(obj)) for kind, obj in deleted}:
             kind, scope = part
             try:
                 actual.set_part(kind, scope, self._list[kind](scope))
             except _BACKEND_ERRORS as e:
                 failures[part] = e
+                # Nothing may be added there any more in this run.
+                actual.drop_part(kind, scope)
         for kind, obj in deleted:
             failure = failures.get((kind, _scope(obj)))
             if failure:
@@ -426,6 +512,8 @@ class Reconciler:
             else:
                 self._owned(kind).discard(obj)
                 report.deleted.append(_text(obj))
+                kernel_changed |= kind != 'networks'
+        return kernel_changed
 
     def _forget_stale_timers(self):
         owned = {repr(obj) for kind in _KINDS for obj in self._owned(kind)}
@@ -434,22 +522,31 @@ class Reconciler:
 
     # Reporting
 
-    def _finish(self, report):
+    def _store(self, report, frr_only):
+        if frr_only:
+            self.state.report = {**self.state.report,
+                                 'frr_check': report.to_dict()}
+        else:
+            self.state.report = report.to_dict()
+
+    def _finish(self, report, frr_only):
         """Sort, save and log the report."""
         for name in _LOGGED:
             getattr(report, name).sort()
-        self.state.report = report.to_dict()
+        self._store(report, frr_only)
         try:
             self.state.save()
-        except OSError as e:
+        except Exception as e:
+            # Whatever it is, what was done must still be reported.
             report.errors.append('cannot save the state file: %s' % e)
             report.errors.sort()
-            self.state.report = report.to_dict()
+            self._store(report, frr_only)
         else:
             self.state.load_error = None
+        logged = self._logged[frr_only]
         for name, level in _LOGGED.items():
             entries = getattr(report, name)
             for entry in entries:
-                if entry not in self._logged.get(name, ()):
+                if entry not in logged.get(name, ()):
                     LOG.log(level, '%s: %s', name.replace('_', ' '), entry)
-            self._logged[name] = entries
+            logged[name] = entries

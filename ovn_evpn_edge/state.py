@@ -49,8 +49,9 @@ class State:
     """What the agent owns, plus what it has to remember between runs.
 
     ``missing_since`` maps the ``repr`` of an object to the wall clock time
-    it was first seen to be unwanted. ``report`` is the last report of the
-    reconciler and has to be JSON serialisable. ``load_error`` says why
+    it was first seen to be unwanted. ``guard_checked`` is the time of the
+    last run that evaluated the delete guards. ``report`` is the last report
+    of the reconciler and has to be JSON serialisable. ``load_error`` says why
     :meth:`load` could not use an existing file.
     """
 
@@ -61,6 +62,7 @@ class State:
         self.networks = set()
         self.missing_since = {}
         self.bulk_since = None
+        self.guard_checked = None
         self.report = {}
         self.load_error = None
 
@@ -98,6 +100,11 @@ class State:
             for key, since in _check(data['missing_since'], dict).items()}
         self.bulk_since = _check(data['bulk_since'],
                                  (int, float, type(None)))
+        # Without it the timers start over, which is no reason to reject the
+        # file.
+        guard_checked = data.get('guard_checked')
+        if isinstance(guard_checked, (int, float)):
+            self.guard_checked = guard_checked
         self.report = _check(data['report'], dict)
 
     def save(self):
@@ -109,6 +116,7 @@ class State:
             'networks': sorted(self.networks),
             'missing_since': self.missing_since,
             'bulk_since': self.bulk_since,
+            'guard_checked': self.guard_checked,
             'report': self.report,
         }
         directory = os.path.dirname(self.path) or '.'

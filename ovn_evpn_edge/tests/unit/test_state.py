@@ -51,6 +51,7 @@ class TestState(unittest.TestCase):
         saved.networks = {'192.0.2.0/24', '2001:db8::/64'}
         saved.missing_since = {repr(ROUTE): 1234.5}
         saved.bulk_since = 99.25
+        saved.guard_checked = 1300.5
         saved.report = {'mode': 'observe', 'problems': ['one'], 'count': 2}
         saved.save()
 
@@ -62,6 +63,7 @@ class TestState(unittest.TestCase):
         self.assertEqual(saved.networks, loaded.networks)
         self.assertEqual(saved.missing_since, loaded.missing_since)
         self.assertEqual(saved.bulk_since, loaded.bulk_since)
+        self.assertEqual(saved.guard_checked, loaded.guard_checked)
         self.assertEqual(saved.report, loaded.report)
         with open(self.path) as f:
             self.assertEqual(1, json.load(f)['version'])
@@ -71,6 +73,23 @@ class TestState(unittest.TestCase):
 
         self.assertIsNone(loaded.load_error)
         self._assert_empty(loaded)
+
+    def test_guard_checked_is_optional(self):
+        saved = state.State(self.path)
+        saved.networks = {'192.0.2.0/24'}
+        saved.save()
+        with open(self.path) as f:
+            data = json.load(f)
+        self.assertIsNone(data.pop('guard_checked'))
+        for content in (data, dict(data, guard_checked='yesterday')):
+            with self.subTest(content):
+                self._write(json.dumps(content).encode())
+
+                loaded = state.State.load(self.path)
+
+                self.assertIsNone(loaded.load_error)
+                self.assertIsNone(loaded.guard_checked)
+                self.assertEqual({'192.0.2.0/24'}, loaded.networks)
 
     def test_corrupt_file_is_empty_with_error(self):
         valid = {'version': 1, 'addresses': [], 'routes': [],

@@ -15,6 +15,8 @@ They refuse what the real ones refuse. ``writes`` records every write call,
 also the refused ones and those that change nothing.
 """
 
+import ipaddress
+
 from ovn_evpn_edge import frr
 from ovn_evpn_edge import kernel
 
@@ -64,6 +66,13 @@ class FakeKernel:
 
     def add_address(self, address):
         self._write('add_address', address)
+        # An IPv6 address exists once on a device, whatever its prefix length.
+        new = ipaddress.ip_interface(address.cidr)
+        for other in self.addresses(address.device) - {address}:
+            if new.version == 6 and new.ip == ipaddress.ip_interface(
+                    other.cidr).ip:
+                raise kernel.KernelError('%s: there is: %s' % (
+                    address.device, other.cidr))
         self.all_addresses.add(address)
 
     def del_address(self, address):
