@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 import pyroute2
+from pyroute2.netlink.exceptions import NetlinkError
 from pyroute2.netlink import rtnl
 
 from ovn_evpn_edge.backends import kernel
@@ -161,6 +162,46 @@ class TestBackOff(WatcherTestCase):
             self.watcher._run()
         self.assertEqual(['DEBUG'], [r.levelname for r in logs.records])
         self.assertEqual(5, self.now)
+
+
+class TestMessages(WatcherTestCase):
+
+    def test_link_message_without_a_name_keeps_the_known_one(self):
+        nameless = Link()
+        nameless.get_attr = lambda name: None
+        address = {'header': {'type': rtnl.RTM_NEWADDR}, 'index': 7}
+        messages = [[nameless], [address]]
+
+        def get():
+            if not messages:
+                self.watcher._stopping.set()
+                raise TimeoutError
+            return messages.pop(0)
+        self.watcher = kernel._Watcher(self.notified.append,
+                                       lambda: {'edge0'})
+        with mock.patch.object(self, '_get', get):
+            self.watcher._run()
+        self.assertEqual([BOTH, BOTH], self.notified)
+        self.assertEqual({7: 'edge0'}, self.watcher._names)
+
+    def test_only_an_unexpected_error_is_logged_with_a_traceback(self):
+        for error, expected in (
+                (OVERFLOW, False),
+                (NetlinkError(errno.EPERM, 'not permitted'), False),
+                (KeyError('index'), True)):
+            with self.subTest(error=error):
+                self.end = 5
+                self.now = 0
+                watcher = self.watcher = kernel._Watcher(
+                    self.notified.append, set, clock=lambda: self.now,
+                    wait=self._wait)
+                with (mock.patch.object(self, '_get', side_effect=error),
+                      self.assertLogs(LOGGER, 'WARNING') as logs):
+                    watcher._run()
+                record, = logs.records
+                self.assertEqual(expected, bool(record.exc_info))
+                if expected:
+                    self.assertIs(error, record.exc_info[1])
 
 
 class TestStop(WatcherTestCase):

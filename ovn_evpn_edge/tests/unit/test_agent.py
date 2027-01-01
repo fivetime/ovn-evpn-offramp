@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from ovn_evpn_edge import agent
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge.cmd import main
 from ovn_evpn_edge import model
 from ovn_evpn_edge import reconciler
@@ -643,7 +644,7 @@ class TestLoop(AgentTestCase):
                 return len(runs) >= 3
             self.assertTrue(wait_for(notified))
 
-    def test_periodic_full_and_frr_reconcile(self):
+    def test_periodic_full_and_announcements_reconcile(self):
         a = self._agent()
         a.options = dataclasses.replace(
             a.options, reconcile_interval=0.1,
@@ -1053,6 +1054,8 @@ class TestWatch(AgentTestCase):
         self.calls = []
         self.nb.start = lambda: self.calls.append('start')
         self.nb.stop = lambda: self.calls.append('stop')
+        # Both are watched, to see what is done for each backend.
+        self.f.capabilities = base.Capabilities(notifies=True)
         for backend in (self.k, self.f):
             self._record(backend, 'watch')
             self._record(backend, 'close')
@@ -1081,6 +1084,15 @@ class TestWatch(AgentTestCase):
             ['start', ('watch', 'kernel'), ('watch', 'frr'),
              'stop', ('close', 'kernel'), ('close', 'frr')], self.calls)
         self.assertEqual([], self._writes())
+
+    def test_backend_that_does_not_notify_is_not_watched(self):
+        self.f.capabilities = base.Capabilities()
+        a = self._agent()
+        a.stop()
+        a.run()
+        self.assertEqual(
+            ['start', ('watch', 'kernel'),
+             'stop', ('close', 'kernel'), ('close', 'frr')], self.calls)
 
     def test_backends_are_closed_whatever_fails(self):
         self.nb.stop = mock.Mock(side_effect=RuntimeError('stop'))

@@ -111,6 +111,16 @@ class TestRun(MainTestCase):
             self._assert_refused('[edge] route_backend: the unscoped',
                                  route_backend='unscoped')
 
+    def test_backend_that_lists_announcements_per_device_returns_2(self):
+        class Scoped(base.Backend):
+            name = 'scoped'
+            kinds = frozenset({'announcements'})
+            capabilities = base.Capabilities(scoped=kinds)
+
+        with mock.patch.dict(backends_module._REGISTRY, {'scoped': Scoped}):
+            self._assert_refused('[edge] announcement_backend: the scoped',
+                                 announcement_backend='scoped')
+
     def test_bgp_as_is_only_required_by_the_frr_backend(self):
         class Other(base.Backend):
             name = 'other'

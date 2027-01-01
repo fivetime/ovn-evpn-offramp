@@ -191,6 +191,19 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
             self.assertIs(Unscoped,
                           config.selected_backends(conf)['announcements'])
 
+    def test_selected_backends_must_not_list_announcements_per_device(self):
+        class Scoped(base.Backend):
+            name = 'scoped'
+            kinds = frozenset(base.KINDS)
+            capabilities = base.Capabilities(scoped=kinds)
+
+        conf = make_conf_from_text('[edge]\nannouncement_backend = scoped\n')
+        with mock.patch.dict(backends._REGISTRY, {'scoped': Scoped}):
+            self.assertRaisesRegex(
+                ValueError, r'^\[edge\] announcement_backend: the scoped '
+                'backend lists announcements per device$',
+                config.selected_backends, conf)
+
     def test_selected_backends_rejects(self):
         for option, name, reason in (
                 ('address_backend', 'nosuch', 'unknown backend "nosuch"'),

@@ -305,6 +305,10 @@ class TestBackendBase(unittest.TestCase):
         self.assertEqual(base.Capabilities(), backend.capabilities)
         self.assertFalse(backend.capabilities.notifies)
 
+    def test_backends_that_notify(self):
+        self.assertTrue(kernel.Kernel.capabilities.notifies)
+        self.assertFalse(frr.Frr.capabilities.notifies)
+
     def test_operations_are_not_implemented(self):
         backend = base.Backend()
         self.assertRaises(NotImplementedError, backend.list, 'routes', 'br-a')

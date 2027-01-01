@@ -51,13 +51,31 @@ class Capabilities:
     """What the agent has to know to treat a backend differently.
 
     :param replace: the kinds that can be replaced in place.
-    :param scoped: the kinds that are listed per device.
-    :param notifies: whether ``watch`` really sends notifications.
+    :param scoped: the kinds that are listed per device: those of
+                   DEVICE_KINDS that the backend serves, and no others.
+    :param notifies: whether ``watch`` sends notifications. The agent only
+                     calls it if this is True.
     """
 
     replace: frozenset[str] = frozenset()
     scoped: frozenset[str] = frozenset()
     notifies: bool = False
+
+
+def scope_error(backend, kind):
+    """Say why the agent cannot use a backend for a kind it serves.
+
+    The agent lists the kinds of DEVICE_KINDS device by device and the others
+    as a whole.
+
+    :param backend: a Backend or its class.
+    :returns: the reason, None if there is none.
+    """
+    scoped = kind in backend.capabilities.scoped
+    if scoped == (kind in DEVICE_KINDS):
+        return None
+    return 'the %s backend %s %s per device' % (
+        backend.name, 'lists' if scoped else 'does not list', kind)
 
 
 class Backend:
@@ -116,7 +134,10 @@ class Backend:
         raise NotImplementedError
 
     def watch(self, notify, devices):
-        """Start watching the target, if the backend can.
+        """Start watching the target.
+
+        Only called if ``capabilities.notifies`` is True; other backends need
+        not have it.
 
         :param notify: called with the kinds that may have changed, from any
                        thread.

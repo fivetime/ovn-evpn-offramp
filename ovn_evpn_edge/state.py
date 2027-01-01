@@ -9,7 +9,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The state file: which kernel and FRR objects the agent added itself.
+"""The state file: which objects on the gateway the agent added itself.
 
 Only objects recorded here may ever be deleted, so a file that is missing
 or cannot be used means that the agent owns nothing.
@@ -62,6 +62,16 @@ def _dump_objects(objects):
                   key=lambda item: tuple(item.values()))
 
 
+def _without_partial_times(data):
+    """Return what save() writes, but when the partial runs took place."""
+    report = dict(data['report'])
+    if 'partial' in report:
+        report['partial'] = {
+            kinds: {**run, 'time': None}
+            for kinds, run in report['partial'].items()}
+    return {**data, 'report': report}
+
+
 class State:
     """What the agent owns, plus what it has to remember between runs.
 
@@ -82,6 +92,9 @@ class State:
         self.guard_checked = None
         self.report = {}
         self.load_error = None
+        # What the last save() of this process wrote, without the times of
+        # the partial runs; None if there was none.
+        self._saved = None
 
     @classmethod
     def load(cls, path):
@@ -124,17 +137,31 @@ class State:
             self.guard_checked = guard_checked
         self.report = _check(data['report'], dict)
 
-    def save(self):
-        """Replace the state file atomically."""
-        data = {
+    def _data(self):
+        """Return what the file has to hold; later changes do not affect it.
+
+        The report is not copied: it is replaced and never changed.
+        """
+        return {
             'version': VERSION,
             'addresses': _dump_objects(self.addresses),
             'routes': _dump_objects(self.routes),
             'announcements': sorted(self.announcements),
-            'missing_since': self.missing_since,
+            'missing_since': dict(self.missing_since),
             'guard_checked': self.guard_checked,
             'report': self.report,
         }
+
+    def needs_save(self):
+        """Whether the file lacks more than the times of partial runs.
+
+        That is always so before the first successful save().
+        """
+        return self._saved != _without_partial_times(self._data())
+
+    def save(self):
+        """Replace the state file atomically."""
+        data = self._data()
         directory = os.path.dirname(self.path) or '.'
         os.makedirs(directory, exist_ok=True)
         fd, temporary = tempfile.mkstemp(
@@ -148,3 +175,4 @@ class State:
         except BaseException:
             os.unlink(temporary)
             raise
+        self._saved = _without_partial_times(data)

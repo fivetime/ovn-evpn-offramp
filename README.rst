@@ -38,9 +38,9 @@ this repository::
 Copy ``etc/ovn-evpn-edge.conf.sample`` to
 ``/etc/ovn-evpn-edge/ovn-evpn-edge.conf`` and replace the example values. Keep
 ``mode = observe`` for now. ``bgp_as`` in the ``[frr]`` section is the AS
-number of the BGP router in the FRR configuration. The agent runs as root without the right to
-override file permissions, so root must own the files it reads, such as the
-private key.
+number of the BGP router in the FRR configuration. The agent runs as root
+without the right to override file permissions, so root must own the files it
+reads, such as the private key.
 
 The ``[edge]`` options ``address_backend``, ``route_backend`` and
 ``announcement_backend`` choose what configures the addresses, the routes and
@@ -66,7 +66,9 @@ See what the agent found and what it would do or has done with::
 
 It shows the last full run. Later runs that only looked at some kinds of
 objects, such as the frequent check of the announcements in FRR, follow as
-``partial run for ...``.
+``partial run for ...``. One that changes nothing and finds the same as the
+one before is not recorded again, so the time shown may be that of an earlier
+run.
 
 If that is right, set ``mode = enforce``. Changes to the configuration are
 applied with ``systemctl reload ovn-evpn-edge``; if the file is not valid, the
@@ -100,6 +102,11 @@ checks it periodically:
 A run that such a change in the kernel causes only adds and repairs. It never
 deletes anything and does not affect the delays below; deletes are left to the
 other runs.
+
+If another program keeps removing the addresses or routes that the agent adds,
+the agent now adds them again every second or two instead of once a minute, and
+identical log lines are suppressed: find the other program and stop it from
+doing so.
 
 Some deletes are delayed or not done at all:
 

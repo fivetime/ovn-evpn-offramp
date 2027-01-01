@@ -328,6 +328,12 @@ class TestReconciler(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, kind):
                 reconciler.Reconciler(fakes.mapping(k, self.f), self.st)
 
+    def test_announcements_are_not_listed_per_device(self):
+        self.f.capabilities = base.Capabilities(scoped=self.f.kinds)
+        self.assertRaisesRegex(
+            ValueError, 'the frr backend lists announcements per device',
+            reconciler.Reconciler, fakes.mapping(self.k, self.f), self.st)
+
     def test_no_or_unknown_kinds_are_refused(self):
         for kinds in (frozenset(), {'routes', 'bridges'}):
             with self.subTest(kinds=kinds):
@@ -1189,6 +1195,79 @@ class TestReconciler(unittest.TestCase):
                          self._writes())
         self.assertEqual(['routes'], list(report.actual))
         self.assertEqual([], report.errors + report.problems)
+
+    def _saves(self, *args, **kwargs):
+        """Run and return whether the state was saved."""
+        with mock.patch.object(self.st, 'save', wraps=self.st.save) as save:
+            self._run(*args, **kwargs)
+        self.assertLessEqual(save.call_count, 1)
+        return save.called
+
+    def test_partial_run_without_news_is_not_saved(self):
+        self._converge()
+        # The first has no stored report to compare with.
+        self.assertTrue(self._saves(at=1, kinds=DEVICE_KINDS))
+        for t in (2, 3):
+            self.assertFalse(self._saves(at=t, kinds=DEVICE_KINDS))
+        self.assertTrue(self._saves(at=4, kinds={'routes'}))
+        self.assertFalse(self._saves(at=5, kinds=DEVICE_KINDS))
+        # Nor if nothing is ever changed.
+        self.assertTrue(self._saves(at=6, kinds=ANNOUNCEMENTS, enforce=False))
+        self.assertFalse(self._saves(at=7, kinds=ANNOUNCEMENTS,
+                                     enforce=False))
+
+    def test_full_run_is_always_saved(self):
+        self._converge()
+        for _ in range(2):
+            self.assertTrue(self._saves())
+
+    def test_partial_run_with_another_report_is_saved(self):
+        self._converge()
+        self._run(kinds=DEVICE_KINDS)
+        self.k.fail_devices = {DEVICE}
+        self.assertTrue(self._saves(kinds=DEVICE_KINDS))
+        self.assertFalse(self._saves(kinds=DEVICE_KINDS))
+        self.assertEqual(self.st.report, state.State.load(self.path).report)
+
+    def test_partial_run_that_writes_is_saved(self):
+        self._converge()
+        for lost in (R1, R2):
+            self.k.all_routes.discard(lost)
+            self.assertTrue(self._saves(kinds=DEVICE_KINDS))
+        # Also if the same write fails again, with the same report.
+        self.k.all_routes.discard(R1)
+        self.k.fail_writes = {'add_route'}
+        for _ in range(2):
+            self.assertTrue(self._saves(kinds=DEVICE_KINDS))
+
+    def test_partial_run_that_evaluates_guards_is_saved(self):
+        self._converge()
+        for t in (1, 2):
+            self.assertTrue(self._saves(at=t, kinds=ANNOUNCEMENTS))
+            self.assertEqual(t,
+                             state.State.load(self.path).guard_checked)
+
+    def test_partial_run_saves_what_an_earlier_run_could_not(self):
+        self._run(NOTHING)
+        self._run(NOTHING, kinds=DEVICE_KINDS)
+        # The disk is full.
+        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
+            self._run(kinds=DEVICE_KINDS)
+        self._run(kinds=DEVICE_KINDS)
+        self.assertEqual(D.routes, state.State.load(self.path).routes)
+        # Something unexpected ends a run after its writes.
+        self.k.wipe()
+        self.st.routes.clear()
+        self._run(NOTHING, kinds=DEVICE_KINDS)
+        self._run(NOTHING, kinds=DEVICE_KINDS)
+        with mock.patch.object(self.r, '_report_unannounced',
+                               side_effect=RuntimeError('unexpected')):
+            self.assertRaises(RuntimeError, self._run, kinds=DEVICE_KINDS)
+        self.assertEqual(set(), state.State.load(self.path).routes)
+        self._clear_writes()
+        self._run(NOTHING, kinds=DEVICE_KINDS)
+        self.assertEqual([], self._writes())
+        self.assertEqual(D.routes, state.State.load(self.path).routes)
 
     def test_all_kinds_by_name_are_stored_as_a_partial_run(self):
         full = self._run(at=1)

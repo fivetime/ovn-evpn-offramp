@@ -22,6 +22,7 @@ from oslo_config import cfg
 from oslo_log import log as logging
 
 from ovn_evpn_edge import agent
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge import config
 from ovn_evpn_edge import nb
 from ovn_evpn_edge import state
@@ -33,7 +34,6 @@ _COMMAND = cfg.StrOpt('command', positional=True, required=False,
 
 _LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
           'contested', 'conflicts', 'errors', 'problems')
-_KINDS = ('addresses', 'routes', 'announcements')
 
 
 def _check_tls_files(ovn):
@@ -110,7 +110,7 @@ def _format_list(name, entries):
 
 def _format_objects(name, objects):
     """Format lists of addresses, routes and announcements as one list."""
-    return _format_list(name, [entry for kind in _KINDS
+    return _format_list(name, [entry for kind in base.KINDS
                                for entry in objects.get(kind, ())])
 
 

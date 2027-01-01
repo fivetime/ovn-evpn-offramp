@@ -338,7 +338,10 @@ class _Watcher:
             self._disturbed = True
             LOG.warning('some changes in the kernel are not noticed at the '
                         'moment, subscribing again: %s: %s',
-                        type(error).__name__, error)
+                        type(error).__name__, error,
+                        # Others are not expected from netlink.
+                        exc_info=(None if isinstance(
+                            error, (OSError, NetlinkError)) else error))
         delay = self._delay
         self._delay = min(2 * delay, _RETRY_MAX)
         self._wait(delay)
@@ -407,7 +410,9 @@ class _Watcher:
         name = message.get_attr('IFLA_IFNAME')
         names = {self._names.get(index), name}
         if message_type == rtnl.RTM_NEWLINK:
-            self._names[index] = name
+            # Not every message about a link has its name.
+            if name is not None:
+                self._names[index] = name
         # A port that leaves a bridge is also reported as a deleted link.
         elif message['family'] != socket.AF_BRIDGE:
             self._names.pop(index, None)

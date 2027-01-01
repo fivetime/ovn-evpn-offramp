@@ -111,7 +111,10 @@ class Agent:
         self.targets = [target_module.build(
             'default', conf, self.options.settings, conf.state_file,
             backends=backends, now=now, monotonic=monotonic)]
-        # Held during a reconciliation.
+        # Keeps reconcile_once() calls of several threads apart, as the
+        # Reconciler is not thread-safe. In run() only the thread of the loop
+        # takes it. What other threads do needs no lock: the watchers read
+        # target.settings, which is only ever replaced as a whole.
         self._lock = threading.Lock()
 
     # Requests, from any thread; the last two also from a signal handler
@@ -254,8 +257,10 @@ class Agent:
             target.last_announcements = finished
 
     def _watch(self, target):
-        """Let the backends of a target report changes."""
+        """Let the backends of a target that can report changes do so."""
         for backend in target.distinct_backends():
+            if not backend.capabilities.notifies:
+                continue
             try:
                 backend.watch(
                     functools.partial(self.target_changed, target.name),

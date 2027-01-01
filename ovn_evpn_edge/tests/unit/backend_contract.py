@@ -13,6 +13,7 @@
 
 import contextlib
 import unittest
+from unittest import mock
 
 from ovn_evpn_edge.backends import base
 
@@ -81,6 +82,20 @@ class BackendContract:
         self.assertLessEqual(backend.kinds, set(base.KINDS))
         self.assertLessEqual(backend.capabilities.replace, backend.kinds)
         self.assertLessEqual(backend.capabilities.scoped, backend.kinds)
+
+    def test_watch_matches_notifies(self):
+        backend = self.make_backend()
+        if backend.capabilities.notifies:
+            self.assertIsNot(base.Backend.watch, type(backend).watch)
+            return
+        # The agent does not call it. If somebody does, nothing happens.
+        notify, devices = mock.Mock(), mock.Mock()
+        self.assertIsNone(backend.watch(notify, devices))
+        for kind in backend.kinds:
+            backend.add(kind, self.samples[kind][0])
+        backend.close()
+        notify.assert_not_called()
+        devices.assert_not_called()
 
     def test_list_of_an_empty_target(self):
         def check(backend, kind, listed, first, second):

@@ -171,9 +171,9 @@ class Reconciler:
     :param backends: maps every kind of base.KINDS, which are also the names
                      of the attributes of State and Desired, to the Backend
                      in charge of it.
-    :raises ValueError: if a kind has no backend that serves it, or if that
-                        of a kind that is managed per device does not list it
-                        per device.
+    :raises ValueError: if a kind has no backend that serves it, or if its
+                        backend does not list it per device although it is
+                        managed like that, or the other way round.
     """
 
     def __init__(self, backends, state, now=time.time,
@@ -184,10 +184,9 @@ class Reconciler:
             if kind not in backends[kind].kinds:
                 raise ValueError('the %s backend has no %s'
                                  % (backends[kind].name, kind))
-        for kind in base.DEVICE_KINDS:
-            if kind not in backends[kind].capabilities.scoped:
-                raise ValueError('the %s backend does not list %s per device'
-                                 % (backends[kind].name, kind))
+            reason = base.scope_error(backends[kind], kind)
+            if reason:
+                raise ValueError(reason)
         self.backends = dict(backends)
         self.state = state
         self._now = now
@@ -198,10 +197,15 @@ class Reconciler:
         # By the kinds of a partial run, as such a run does not see
         # everything; None for full runs.
         self._logged = {}
+        # Whether the current run has called a backend to change something.
+        self._wrote = False
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
             kinds=None, guard_gap=GUARD_GAP):
         """Reconcile once and save the state file.
+
+        A partial run that has written nothing to a backend does not save it
+        again only to record that it took place.
 
         Errors of the backends and of saving the state are reported, not
         raised. Any other exception propagates, and the state is then not
@@ -236,6 +240,7 @@ class Reconciler:
         if not kinds or not kinds.issubset(base.KINDS):
             raise ValueError('cannot reconcile the kinds %s' % sorted(kinds))
         partial = None if full else '+'.join(sorted(kinds))
+        self._wrote = False
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
         # Read together with the time, before anything that takes long.
@@ -470,6 +475,7 @@ class Reconciler:
         :returns: whether the new route is there now.
         """
         backend = self.backends['routes']
+        self._wrote = True
         try:
             backend.remove('routes', old)
         except base.BackendError as e:
@@ -506,6 +512,7 @@ class Reconciler:
         :param add: the method of the backend that does it.
         :returns: whether the object is there now.
         """
+        self._wrote = True
         try:
             created = add(kind, obj)
         except base.Conflict as e:
@@ -585,6 +592,7 @@ class Reconciler:
                                    'installed: %s' % (_text(obj),
                                                       _text(awaited)))
                 continue
+            self._wrote = True
             try:
                 self.backends[kind].remove(kind, obj)
             except base.BackendError as e:
@@ -728,7 +736,9 @@ class Reconciler:
             getattr(report, name).sort()
         self._store(report, partial)
         try:
-            self.state.save()
+            # needs_save() also knows of what an earlier run could not save.
+            if partial is None or self._wrote or self.state.needs_save():
+                self.state.save()
         except Exception as e:
             # Whatever it is, what was done must still be reported.
             report.errors.append('cannot save the state file: %s' % e)
