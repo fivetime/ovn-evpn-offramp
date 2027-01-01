@@ -34,6 +34,7 @@ D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
 EMPTY = model.Snapshot((), {})
 MAPPING = '%s:%s' % (nb_fixture.EXTERNAL_SWITCH, DEVICE)
 TENANT = ', '.join(map(str, nb_fixture.settings().public_ipv6_prefixes))
+ANNOUNCEMENTS = frozenset({'announcements'})
 NEW_TENANT = '2001:db8:5::/48'
 NEW_SUBNET = '2001:db8:5:1::/64'
 
@@ -148,7 +149,8 @@ class AgentTestCase(unittest.TestCase):
     def _agent(self, **options):
         self._configure(**options)
         conf = test_config.make_conf(['--config-file', self.path])
-        return agent.Agent(conf, nb=self.nb, kernel=self.k, frr=self.f,
+        return agent.Agent(conf, nb=self.nb,
+                           backends=fakes.mapping(self.k, self.f),
                            now=lambda: self.t, monotonic=lambda: self.t)
 
     def _writes(self):
@@ -185,13 +187,13 @@ class AgentTestCase(unittest.TestCase):
         return thread
 
     def _record_runs(self, a):
-        """Return a list that gets the frr_only argument of every run."""
+        """Return a list that gets, for every run, whether it is partial."""
         runs = []
         real = a.reconciler.run
 
         def run(*args, **kwargs):
             report = real(*args, **kwargs)
-            runs.append(kwargs['frr_only'])
+            runs.append(kwargs['kinds'] is not None)
             return report
         a.reconciler.run = run
         return runs
@@ -224,7 +226,7 @@ class TestReconcileOnce(AgentTestCase):
         a = self._converged()
         self.k.wipe()
         self.f.all_networks.clear()
-        a.reconcile_once(frr_only=True)
+        a.reconcile_once(kinds=ANNOUNCEMENTS)
         self.assertEqual([], self.k.writes)
         self.assertEqual(D.announcements, self.f.all_networks)
 
@@ -240,7 +242,7 @@ class TestReconcileOnce(AgentTestCase):
                 static_routes=first.static_routes + (route,)), *others),
             {**self.nb.snap.port_switches,
              'lrp-pool': nb_fixture.EXTERNAL_SWITCH})
-        report = a.reconcile_once(frr_only=True)
+        report = a.reconcile_once(kinds=ANNOUNCEMENTS)
         self.assertTrue(report.nb_synced)
         self.assertEqual([], self._writes())
         a.reconcile_once()
@@ -248,7 +250,7 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual([('add_network', '192.0.2.0/24')], self.f.writes)
 
     def test_frr_only_before_the_first_full_run_knows_nothing(self):
-        report = self._agent().reconcile_once(frr_only=True)
+        report = self._agent().reconcile_once(kinds=ANNOUNCEMENTS)
         self.assertIsNone(report.desired)
         self.assertFalse(report.nb_synced)
         self.assertEqual([], self._writes())
@@ -258,28 +260,28 @@ class TestReconcileOnce(AgentTestCase):
         self.nb.synced_value = False
         a.reconcile_once()
         self.nb.synced_value = True
-        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
         a.reconcile_once()
-        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertTrue(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
         self.nb.synced_value = False
-        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
 
     def test_frr_only_after_a_quick_reconnect_does_not_trust_old_data(self):
         a = self._converged()
-        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertTrue(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
         # Lost and back before any run has noticed.
         self.nb.synced_value = False
         self.nb.synced_value = True
-        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
         self.assertTrue(a.reconcile_once().nb_synced)
-        self.assertTrue(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertTrue(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
 
     def test_frr_only_after_a_failed_full_run_is_not_synced(self):
         a = self._converged()
         with mock.patch.object(a.reconciler, 'run',
                                side_effect=RuntimeError('boom')):
             self.assertRaises(RuntimeError, a.reconcile_once)
-        self.assertFalse(a.reconcile_once(frr_only=True).nb_synced)
+        self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
 
     def test_nb_never_synced_does_nothing(self):
         self._converged()
@@ -518,7 +520,7 @@ class TestLoop(AgentTestCase):
         self._configure()
         conf = test_config.make_conf(['--config-file', self.path])
         # The real client, with nothing listening on port 1.
-        a = agent.Agent(conf, kernel=self.k, frr=self.f)
+        a = agent.Agent(conf, backends=fakes.mapping(self.k, self.f))
         runs = self._record_runs(a)
         thread = self._start(a)
         self.assertTrue(wait_for(lambda: runs))
@@ -633,7 +635,7 @@ class TestLoop(AgentTestCase):
         a.options = dataclasses.replace(a.options, reconcile_interval=0.05)
         before = a.reconciler, a.reconciler.state
         real = self.k.addresses
-        a.reconciler._list['addresses'] = mock.Mock(
+        self.k.addresses = mock.Mock(
             side_effect=[RuntimeError('boom'), *[real(DEVICE)] * 1000])
         with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
             self._start(a)

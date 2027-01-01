@@ -9,7 +9,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bring the kernel and FRR to the desired state, carefully.
+"""Bring what the backends configure to the desired state, carefully.
 
 What is missing is added first. Only what the state file records as added by
 the agent is ever deleted, and only if all of these agree:
@@ -33,13 +33,11 @@ but are moved along when the wall clock is set.
 
 import collections
 import dataclasses
-import functools
 import ipaddress
 import logging
 import time
 
-from ovn_evpn_edge.backends import frr as frr_module
-from ovn_evpn_edge.backends import kernel as kernel_module
+from ovn_evpn_edge.backends import base
 
 LOG = logging.getLogger(__name__)
 
@@ -52,11 +50,8 @@ BULK_PERSIST = 600
 # nothing is known about the time in between; the default of run().
 GUARD_GAP = 180
 
-# In the order of adding; deletes go the other way round. These are also the
-# names of the attributes of State and Desired.
-_KINDS = ('addresses', 'routes', 'announcements')
-
-_BACKEND_ERRORS = (kernel_module.KernelError, frr_module.FrrError)
+# The only partial run there is.
+_PARTIAL = frozenset({'announcements'})
 
 # Report lists that are logged when an entry is new.
 _LOGGED = {'added': logging.INFO, 'deleted': logging.INFO,
@@ -156,33 +151,41 @@ class _Actual:
 
 
 class Reconciler:
-    """Compares the desired state with the kernel and FRR and acts on it.
+    """Compares the desired state with the actual one and acts on it.
 
     Not thread-safe: the caller must not let two runs overlap.
+
+    :param backends: maps every kind of base.KINDS, which are also the names
+                     of the attributes of State and Desired, to the Backend
+                     in charge of it.
+    :raises ValueError: if a kind has no backend that serves it.
     """
 
-    def __init__(self, kernel, frr, state, now=time.time,
+    def __init__(self, backends, state, now=time.time,
                  monotonic=time.monotonic):
-        self.kernel = kernel
-        self.frr = frr
+        for kind in base.KINDS:
+            if kind not in backends:
+                raise ValueError('no backend for %s' % kind)
+            if kind not in backends[kind].kinds:
+                raise ValueError('the %s backend has no %s'
+                                 % (backends[kind].name, kind))
+        self.backends = dict(backends)
         self.state = state
         self._now = now
         self._monotonic = monotonic
         # How far the wall clock was ahead of the monotonic one when the
         # guards were last evaluated by this process.
         self._clock_offset = None
-        self._list = {'addresses': kernel.addresses,
-                      'routes': kernel.routes,
-                      'announcements': lambda _: frr.networks()}
-        # Per value of frr_only, as such a run does not see everything.
+        # By whether the run was partial, as such a run does not see
+        # everything.
         self._logged = {False: {}, True: {}}
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
-            frr_only=False, guard_gap=GUARD_GAP):
+            kinds=None, guard_gap=GUARD_GAP):
         """Reconcile once and save the state file.
 
-        Errors of the kernel, of FRR and of saving the state are reported,
-        not raised. Any other exception propagates, and the state is then not
+        Errors of the backends and of saving the state are reported, not
+        raised. Any other exception propagates, and the state is then not
         saved. The caller must keep the same State object, which knows what
         was added so far, and run again.
 
@@ -194,14 +197,19 @@ class Reconciler:
                           nothing is deleted otherwise.
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
-        :param frr_only: leave the kernel alone, only look at the
-                         announcements in FRR.
+        :param kinds: the kinds to look at, the others are left alone; None
+                      for all of them. The only other value supported is
+                      frozenset({'announcements'}).
         :param guard_gap: seconds without an evaluation of the delete guards
                           after which their timers start over; must be longer
                           than the interval between runs.
         :returns: a Report. The state file has that of the last full run,
-                  and under 'frr_check' that of a later frr_only run.
+                  and under 'frr_check' that of a later partial run.
+        :raises ValueError: if kinds is not supported.
         """
+        partial = kinds is not None
+        if partial and kinds != _PARTIAL:
+            raise ValueError('cannot reconcile only %s' % sorted(kinds))
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
         # Read together with the time, before anything that takes long.
@@ -212,10 +220,11 @@ class Reconciler:
         if desired is not None:
             report.problems.extend(desired.problems)
             report.desired = {kind: _texts(getattr(desired, kind))
-                              for kind in _KINDS}
+                              for kind in base.KINDS}
 
-        actual = self._list_all(devices, frr_only, report)
-        for kind in _KINDS:
+        actual = self._list_all(
+            devices, kinds if partial else base.KINDS, report)
+        for kind in base.KINDS:
             objects = actual.objects(kind)
             if objects is not None:
                 report.actual[kind] = _texts(objects)
@@ -228,7 +237,7 @@ class Reconciler:
 
         failed = self._add_missing(wanted, actual, enforce, report)
         if desired is not None and nb_synced:
-            unwanted = [(kind, obj) for kind in reversed(_KINDS)
+            unwanted = [(kind, obj) for kind in reversed(base.KINDS)
                         for obj in sorted(self._owned(kind) - wanted[kind],
                                           key=repr)
                         if self._configured(obj, devices)]
@@ -250,7 +259,7 @@ class Reconciler:
         if desired is not None:
             self._report_unannounced(desired, actual, report)
 
-        self._finish(report, frr_only)
+        self._finish(report, partial)
         return report
 
     def _owned(self, kind):
@@ -262,34 +271,40 @@ class Reconciler:
 
     # Looking
 
-    def _list_all(self, devices, frr_only, report):
+    def _list_all(self, devices, kinds, report):
         actual = _Actual()
-        for device in () if frr_only else sorted(devices):
+        kinds = [kind for kind in base.KINDS if kind in kinds]
+        scoped = [kind for kind in kinds
+                  if kind in self.backends[kind].capabilities.scoped]
+        for device in sorted(devices):
             listed = {}
-            try:
-                for kind in ('addresses', 'routes'):
-                    try:
-                        listed[kind] = self._list[kind](device)
-                    except kernel_module.DeviceNotFound:
-                        raise
-                    except kernel_module.KernelError as e:
-                        report.errors.append(str(e))
-            except kernel_module.DeviceNotFound as e:
-                report.errors.append(str(e))
-                continue
+            for kind in scoped:
+                backend = self.backends[kind]
+                try:
+                    listed[kind] = backend.list(kind, device)
+                except base.ScopeNotFound as e:
+                    # Reported once, and nothing on the device is touched.
+                    report.errors.append('%s: %s' % (backend.name, e))
+                    listed.clear()
+                    break
+                except base.BackendError as e:
+                    report.errors.append('%s: %s' % (backend.name, e))
             for kind, objects in listed.items():
                 actual.set_part(kind, device, objects)
-        try:
-            actual.set_part('announcements', None,
-                            self._list['announcements'](None))
-        except frr_module.FrrError as e:
-            report.errors.append('frr: %s' % e)
+        for kind in kinds:
+            if kind in scoped:
+                continue
+            backend = self.backends[kind]
+            try:
+                actual.set_part(kind, None, backend.list(kind, None))
+            except base.BackendError as e:
+                report.errors.append('%s: %s' % (backend.name, e))
         return actual
 
     def _wanted(self, desired, actual):
         """Return what should be there, as a set for each kind."""
         source = self.state if desired is None else desired
-        wanted = {kind: set(getattr(source, kind)) for kind in _KINDS}
+        wanted = {kind: set(getattr(source, kind)) for kind in base.KINDS}
         # What somebody else announces already need not be announced.
         foreign = ((actual.objects('announcements') or set()) -
                    self.state.announcements)
@@ -310,7 +325,7 @@ class Reconciler:
                 if route.dst in destinations}
 
     def _report_unconfigured(self, wanted, devices, report):
-        for kind in _KINDS:
+        for kind in base.KINDS:
             for obj in self._owned(kind) | wanted[kind]:
                 if not self._configured(obj, devices):
                     report.problems.append('%s: left alone, the device is '
@@ -337,7 +352,7 @@ class Reconciler:
         """
         # The other lists are shared with the report.
         attempt = dataclasses.replace(report, conflicts=[], errors=[])
-        for kind in _KINDS:
+        for kind in base.KINDS:
             for obj in sorted(wanted[kind], key=repr):
                 if not actual.listed(kind, obj):
                     continue
@@ -348,12 +363,12 @@ class Reconciler:
                 elif not enforce:
                     attempt.would_add.append(_text(obj))
                 else:
-                    add = (self.kernel.add_address if kind == 'addresses'
-                           else functools.partial(self.frr.add, kind))
-                    self._add(add, kind, obj, actual, attempt)
+                    self._add(self.backends[kind].add, kind, obj, actual,
+                              attempt)
         return attempt
 
     def _add_route(self, route, actual, enforce, report):
+        backend = self.backends['routes']
         others = {other for other in actual.objects('routes')
                   if other.dst == route.dst and other != route}
         if others:
@@ -364,11 +379,14 @@ class Reconciler:
                 report.conflicts.append('%s: there is %s' % (
                     _text(route), ', '.join(_texts(others))))
                 return
-            add = self.kernel.replace_route
+            if 'routes' not in backend.capabilities.replace:
+                raise NotImplementedError('the %s backend cannot replace '
+                                          'routes' % backend.name)
+            add = backend.replace
         elif actual.has('routes', route):
             return
         else:
-            add = self.kernel.add_route
+            add = backend.add
 
         if not enforce:
             report.would_add.append(_text(route))
@@ -387,14 +405,15 @@ class Reconciler:
         It becomes ours only if this has created it: somebody else may have
         added the same one in the meantime.
 
+        :param add: the method of the backend that does it.
         :returns: whether the object is there now.
         """
         try:
-            created = add(obj)
-        except kernel_module.RouteExists as e:
+            created = add(kind, obj)
+        except base.Conflict as e:
             report.conflicts.append('%s: %s' % (_text(obj), e))
             return False
-        except _BACKEND_ERRORS as e:
+        except base.BackendError as e:
             report.errors.append('%s: %s' % (_text(obj), e))
             return False
         actual.add(kind, obj)
@@ -439,22 +458,19 @@ class Reconciler:
 
         :param unwanted: (kind, object) pairs of what we own, in the order of
                          deletion.
-        :returns: whether something is gone from the kernel.
+        :returns: whether something is gone that can be in the way of an
+                  addition.
         """
         due = self._due(unwanted, hold_time, report)
         # Objects on unconfigured devices cannot be deleted: leave them out.
         owned = collections.Counter(
-            kind for kind in _KINDS for obj in self._owned(kind)
+            kind for kind in base.KINDS for obj in self._owned(kind)
             if self._configured(obj, devices))
         # What is already gone counts as well: that so much is unwanted is
         # what makes the desired state suspicious.
         if self._refuse_bulk(due, owned, hold_time, report):
             return False
 
-        delete = {'addresses': self.kernel.del_address,
-                  'routes': self.kernel.del_route,
-                  'announcements': functools.partial(self.frr.remove,
-                                                     'announcements')}
         deleted = []
         for kind, obj in due:
             if not actual.listed(kind, obj):
@@ -470,8 +486,8 @@ class Reconciler:
                                                       _text(awaited)))
                 continue
             try:
-                delete[kind](obj)
-            except _BACKEND_ERRORS as e:
+                self.backends[kind].remove(kind, obj)
+            except base.BackendError as e:
                 report.errors.append('%s: %s' % (_text(obj), e))
             else:
                 deleted.append((kind, obj))
@@ -502,7 +518,7 @@ class Reconciler:
                 if (new.device != obj.device or
                         ipaddress.ip_interface(new.cidr).ip != ip):
                     continue
-                # The kernel takes an IPv6 address once, whatever the prefix
+                # A device takes an IPv6 address once, whatever the prefix
                 # length, but an IPv4 address once for each length.
                 in_the_way = ip.version == 6
             if not (in_the_way and actual.listed(kind, new)):
@@ -512,10 +528,11 @@ class Reconciler:
     def _due(self, unwanted, hold_time, report):
         """Update the hold timers and return what has passed the hold time.
 
-        The timers do not depend on what this run can list or delete: with
-        frr_only the result has kernel objects too, and if FRR failed it has
-        announcements, so that the bulk guard sees them. Without those of FRR,
-        an announcement is unwanted only if it is not desired.
+        The timers do not depend on what this run can list or delete: the
+        result also has objects of the kinds that a partial run leaves alone
+        and of those that could not be listed, so that the bulk guard sees
+        them. If the announcements could not be listed, one is unwanted only
+        if it is not desired.
         """
         timers = self.state.missing_since
         for key in set(timers) - {repr(obj) for _, obj in unwanted}:
@@ -565,15 +582,17 @@ class Reconciler:
     def _confirm_deleted(self, deleted, actual, report):
         """Look again and give up the ownership of what is really gone.
 
-        :returns: whether something is gone from the kernel.
+        :returns: whether something is gone that can be in the way of an
+                  addition.
         """
         failures = {}
-        kernel_changed = False
+        made_room = False
         for part in {(kind, _scope(obj)) for kind, obj in deleted}:
             kind, scope = part
             try:
-                actual.set_part(kind, scope, self._list[kind](scope))
-            except _BACKEND_ERRORS as e:
+                actual.set_part(kind, scope,
+                                self.backends[kind].list(kind, scope))
+            except base.BackendError as e:
                 failures[part] = e
                 # Nothing may be added there any more in this run.
                 actual.drop_part(kind, scope)
@@ -588,38 +607,38 @@ class Reconciler:
             else:
                 self._owned(kind).discard(obj)
                 report.deleted.append(_text(obj))
-                kernel_changed |= kind != 'announcements'
-        return kernel_changed
+                made_room |= kind != 'announcements'
+        return made_room
 
     def _forget_stale_timers(self):
-        owned = {repr(obj) for kind in _KINDS for obj in self._owned(kind)}
+        owned = {repr(obj) for kind in base.KINDS for obj in self._owned(kind)}
         for key in set(self.state.missing_since) - owned:
             del self.state.missing_since[key]
 
     # Reporting
 
-    def _store(self, report, frr_only):
-        if frr_only:
+    def _store(self, report, partial):
+        if partial:
             self.state.report = {**self.state.report,
                                  'frr_check': report.to_dict()}
         else:
             self.state.report = report.to_dict()
 
-    def _finish(self, report, frr_only):
+    def _finish(self, report, partial):
         """Sort, save and log the report."""
         for name in _LOGGED:
             getattr(report, name).sort()
-        self._store(report, frr_only)
+        self._store(report, partial)
         try:
             self.state.save()
         except Exception as e:
             # Whatever it is, what was done must still be reported.
             report.errors.append('cannot save the state file: %s' % e)
             report.errors.sort()
-            self._store(report, frr_only)
+            self._store(report, partial)
         else:
             self.state.load_error = None
-        logged = self._logged[frr_only]
+        logged = self._logged[partial]
         for name, level in _LOGGED.items():
             entries = getattr(report, name)
             for entry in entries:

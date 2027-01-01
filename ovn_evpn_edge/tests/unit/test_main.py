@@ -24,7 +24,9 @@ from unittest import mock
 from ovn_evpn_edge import agent
 from ovn_evpn_edge.cmd import main
 from ovn_evpn_edge import config
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge.backends import kernel
+from ovn_evpn_edge.tests.unit import fakes
 from ovn_evpn_edge.tests.unit import nb_fixture
 from ovn_evpn_edge.tests.unit import test_agent
 from ovn_evpn_edge.tests.unit import test_config
@@ -128,7 +130,8 @@ class TestRun(MainTestCase):
         real = agent.Agent
 
         def create(conf):
-            return real(conf, nb=self.nb, kernel=self.k, frr=self.f)
+            return real(conf, nb=self.nb,
+                        backends=fakes.mapping(self.k, self.f))
         with mock.patch.object(main.agent, 'Agent', side_effect=create):
             return self._main()
 
@@ -157,8 +160,11 @@ class TestRun(MainTestCase):
         self._configure()
         conf = test_config.make_conf(['--config-file', self.path])
         a = agent.Agent(conf)
-        self.assertIsInstance(a.reconciler.kernel, agent.kernel_module.Kernel)
-        self.assertEqual(64500, a.reconciler.frr.bgp_as)
+        backends = a.reconciler.backends
+        self.assertIsInstance(backends['routes'], kernel.Kernel)
+        self.assertIs(backends['addresses'], backends['routes'])
+        self.assertIsInstance(backends['announcements'], frr.Frr)
+        self.assertEqual(64500, backends['announcements'].bgp_as)
 
 
 class TestLock(MainTestCase):
@@ -265,7 +271,7 @@ class TestStatus(MainTestCase):
         self.assertNotIn('frr_check', self._main('status')[1])
         self.t += 15
         self.f.down = True
-        a.reconcile_once(frr_only=True)
+        a.reconcile_once(kinds=test_agent.ANNOUNCEMENTS)
         _, out, _ = self._main('status')
         check = out[out.index('frr_check:'):]
         self.assertIn(datetime.datetime.fromtimestamp(
@@ -276,7 +282,7 @@ class TestStatus(MainTestCase):
         self.f.down = False
         lost = min(self.f.all_networks)
         self.f.all_networks.discard(lost)
-        a.reconcile_once(frr_only=True)
+        a.reconcile_once(kinds=test_agent.ANNOUNCEMENTS)
         _, out, _ = self._main('status')
         check = out[out.index('frr_check:'):]
         self.assertRegex(check, r'(?m)^  added: 1\n +- %s$' % re.escape(lost))

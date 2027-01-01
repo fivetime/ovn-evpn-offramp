@@ -11,8 +11,8 @@
 # limitations under the License.
 """The agent: decides when to reconcile, and with which configuration.
 
-Starting, stopping and reloading change nothing by themselves. The kernel and
-FRR are only touched by the reconciler, for a difference it has found.
+Starting, stopping and reloading change nothing by themselves. Only the
+reconciler makes the backends change anything, for a difference it has found.
 """
 
 import dataclasses
@@ -22,8 +22,7 @@ import queue
 import threading
 import time
 
-from ovn_evpn_edge.backends import frr as frr_module
-from ovn_evpn_edge.backends import kernel as kernel_module
+from ovn_evpn_edge import backends as backends_module
 from ovn_evpn_edge import config
 from ovn_evpn_edge import model
 from ovn_evpn_edge import nb as nb_module
@@ -73,26 +72,32 @@ class Options:
                            self.frr_reconcile_interval))
 
 
+def _default_backends(conf):
+    """Return the backends by the kinds they serve, one instance each."""
+    instances = [backends_module.get_class(name).from_conf(conf)
+                 for name in ('kernel', 'frr')]
+    return {kind: backend for backend in instances for kind in backend.kinds}
+
+
 class Agent:
     """Reconciles on changes in the OVN NB database and periodically.
 
     There is one State and one Reconciler for the life of the agent: they
     know what was added even if it could not be saved.
 
-    :param nb: the NB client, :param kernel: the kernel and :param frr: FRR;
-               the real ones by default.
+    :param nb: the NB client and :param backends: the Backend for each kind,
+               see Reconciler; the real ones by default.
     :param now: the wall clock and :param monotonic: the monotonic clock of
                 the reconciler.
     """
 
-    def __init__(self, conf, nb=None, kernel=None, frr=None, now=time.time,
+    def __init__(self, conf, nb=None, backends=None, now=time.time,
                  monotonic=time.monotonic):
         self.conf = conf
         self.options = Options.load(conf)
         self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
         self.reconciler = reconciler.Reconciler(
-            kernel_module.Kernel() if kernel is None else kernel,
-            frr_module.Frr.from_conf(conf) if frr is None else frr,
+            _default_backends(conf) if backends is None else backends,
             state.State.load(conf.state_file), now=now, monotonic=monotonic)
         # Held during a reconciliation.
         self._lock = threading.Lock()
@@ -128,24 +133,24 @@ class Agent:
         self._wakeups.put(None)
 
     def stop(self):
-        """Make run() return, leaving the kernel and FRR as they are."""
+        """Make run() return, leaving everything configured as it is."""
         self._stopping = True
         self._wakeups.put(None)
 
     # Work
 
-    def reconcile_once(self, frr_only=False):
+    def reconcile_once(self, kinds=None):
         """Reconcile now and return the Report.
 
-        With frr_only the NB data of the last full run is used. The prefix of
-        a new pool is thus never announced before its address is added. The
-        data only counts as synchronised while the connection it came from
-        lasts.
+        With kinds, see Reconciler.run(), this is a partial run: it uses the
+        NB data of the last full run. The prefix of a new pool is thus never
+        announced before its address is added. The data only counts as
+        synchronised while the connection it came from lasts.
         """
         with self._lock:
             options = self.options
             sync_id = self._snapshot_sync_id
-            if not frr_only:
+            if kinds is None:
                 self._snapshot_sync_id = None
                 sync_id = self._update_snapshot()
             nb_synced = sync_id is not None and sync_id == self.nb.sync_id()
@@ -156,7 +161,7 @@ class Agent:
             report = self.reconciler.run(
                 desired, devices=options.devices, nb_synced=nb_synced,
                 enforce=options.enforce, hold_time=options.hold_time,
-                frr_only=frr_only, guard_gap=options.guard_gap)
+                kinds=kinds, guard_gap=options.guard_gap)
             self._snapshot_sync_id = sync_id
             return report
 
@@ -207,7 +212,7 @@ class Agent:
                  'enforce' if options.enforce else 'observe')
         self._try_reconcile()
 
-    def _try_reconcile(self, frr_only=False, only_if_changed=False):
+    def _try_reconcile(self, kinds=None, only_if_changed=False):
         """Reconcile unless stopping; log what goes wrong.
 
         :param only_if_changed: do nothing if the last full run has already
@@ -215,18 +220,18 @@ class Agent:
         """
         if self._stopping:
             return
-        if not frr_only:
+        if kinds is None:
             # Before the snapshot is taken: a later change is a new one.
             self._changed = False
             self._change_due = math.inf
         try:
             if only_if_changed and self._is_reconciled():
                 return
-            self.reconcile_once(frr_only)
+            self.reconcile_once(kinds)
         except Exception:
             LOG.exception('reconciliation failed, trying again later')
         self._last_frr = time.monotonic()
-        if not frr_only:
+        if kinds is None:
             self._last_full = self._last_frr
 
     def run(self):
@@ -255,7 +260,7 @@ class Agent:
         elif now >= self._change_due:
             self._try_reconcile(only_if_changed=True)
         elif now >= frr_due:
-            self._try_reconcile(frr_only=True)
+            self._try_reconcile(kinds=frozenset({'announcements'}))
         else:
             self._wait(min(full_due, self._change_due, frr_due) - now)
 

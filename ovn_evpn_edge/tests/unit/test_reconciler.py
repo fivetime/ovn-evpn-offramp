@@ -19,7 +19,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge.backends import frr
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import model
 from ovn_evpn_edge import reconciler
 from ovn_evpn_edge import state
@@ -42,6 +44,8 @@ OTHER_VIA = '2001:db8:ef28:2a00:2:1:0:9999'
 R3_VIA = '2001:db8:ef28:2a00:2:1:0:1300'
 # All of the tenant prefix.
 COVERING = '2001:db8:ef28:2a00:2:2::/96'
+
+ANNOUNCEMENTS = frozenset({'announcements'})
 
 
 def today():
@@ -89,11 +93,11 @@ class TestReconciler(unittest.TestCase):
         self.step = 0
         self._use(fakes.FakeKernel(), fakes.FakeFrr())
 
-    def _use(self, kernel, frr_, st=None):
-        self.k = kernel
+    def _use(self, kernel_, frr_, st=None):
+        self.k = kernel_
         self.f = frr_
         self.st = st or state.State(self.path)
-        self.r = reconciler.Reconciler(self.k, self.f, self.st,
+        self.r = reconciler.Reconciler(fakes.mapping(self.k, self.f), self.st,
                                        now=lambda: self.t + self.step,
                                        monotonic=lambda: self.t)
 
@@ -297,6 +301,49 @@ class TestReconciler(unittest.TestCase):
         report = self._run(None, nb_synced=False)
         self.assertEqual([], self._writes() + report.conflicts)
 
+    # Backends
+
+    def test_every_kind_needs_a_backend_that_serves_it(self):
+        good = fakes.mapping(self.k, self.f)
+        for kind in base.KINDS:
+            missing = {k: b for k, b in good.items() if k != kind}
+            wrong = {**good, kind: self.k if kind == 'announcements'
+                     else self.f}
+            for backends in (missing, wrong):
+                with self.subTest(kind=kind, backends=backends), \
+                        self.assertRaisesRegex(ValueError, kind):
+                    reconciler.Reconciler(backends, self.st)
+
+    def test_other_sets_of_kinds_are_refused(self):
+        for kinds in (frozenset(), frozenset({'routes'}),
+                      frozenset(base.KINDS)):
+            with self.subTest(kinds=kinds):
+                self.assertRaises(ValueError, self._run, kinds=kinds)
+        self.assertEqual([], self._writes())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_list_errors_name_the_backend(self):
+        self.k.fail_devices = {DEVICE}
+        self.f.down = True
+        self.assertEqual(['frr: frr is down',
+                          'kernel: %s: no such device' % DEVICE],
+                         self._run().errors)
+        self.k.fail_devices = set()
+        with mock.patch.object(self.k, 'routes',
+                               side_effect=kernel.KernelError('boom')):
+            report = self._run()
+        self.assertEqual(['frr: frr is down', 'kernel: boom'], report.errors)
+        self.assertEqual(D.addresses, self._owned())
+
+    def test_route_is_not_changed_without_replace_support(self):
+        self._converge()
+        self.k.capabilities = base.Capabilities(scoped=self.k.kinds)
+        changed = dataclasses.replace(R1, via=OTHER_VIA)
+        desired = dataclasses.replace(D, routes=D.routes - {R1} | {changed})
+        self.assertRaises(NotImplementedError, self._run, desired)
+        self.assertEqual([], self._writes())
+        self.assertEqual(D.routes, self.st.routes)
+
     # Restoring
 
     def test_owned_object_readded_when_removed_externally(self):
@@ -310,7 +357,7 @@ class TestReconciler(unittest.TestCase):
     def test_owned_announcement_readded_after_frr_restart(self):
         self._converge()
         self.f.all_networks.clear()
-        self._run(frr_only=True)
+        self._run(kinds=ANNOUNCEMENTS)
         self.assertEqual(D.announcements, self.f.all_networks)
         self.assertEqual(D.announcements, self.st.announcements)
 
@@ -484,7 +531,8 @@ class TestReconciler(unittest.TestCase):
     def test_frr_only_run_does_not_get_around_bulk_guard(self):
         self._converge()
         for t in (0, 15, 30, 45, 60):
-            report = self._run(NOTHING, at=t, frr_only=t % 60 != 0)
+            report = self._run(NOTHING, at=t, kinds=None if t % 60 == 0
+                               else ANNOUNCEMENTS)
             self.assertEqual([], self._writes())
         self.assertEqual(8, len(report.refused))
 
@@ -740,7 +788,7 @@ class TestReconciler(unittest.TestCase):
     # Reporting
 
     def test_frr_only_touches_only_announcements(self):
-        report = self._run(frr_only=True)
+        report = self._run(kinds=ANNOUNCEMENTS)
         self.assertEqual([], self.k.writes)
         self.assertEqual(D.announcements, self._owned())
         self.assertEqual(['announcements'], list(report.actual))
@@ -832,7 +880,7 @@ class TestReconciler(unittest.TestCase):
         with self.assertLogs(reconciler.LOG, 'ERROR') as logs:
             for _ in range(3):
                 self._run()
-                self._run(frr_only=True)
+                self._run(kinds=ANNOUNCEMENTS)
         self.assertEqual(1, len(logs.output))
         self.assertIn(DEVICE, logs.output[0])
 
@@ -882,7 +930,7 @@ class TestReconciler(unittest.TestCase):
         def slow(device):
             self.t += 8
             return real(device)
-        with mock.patch.dict(self.r._list, addresses=slow):
+        with mock.patch.object(self.k, 'addresses', slow):
             self._run(without(D, R1), at=0)
         self.assertEqual(8, self.t)
         self._run(without(D, R1), at=10)
@@ -980,7 +1028,7 @@ class TestReconciler(unittest.TestCase):
         self._converge()
         self._run(without(D, R1), at=0)
         for t in range(15, 601, 15):
-            self._run(without(D, R1), at=t, frr_only=True)
+            self._run(without(D, R1), at=t, kinds=ANNOUNCEMENTS)
         self.assertEqual(600, self.st.guard_checked)
         self.assertEqual({repr(R1): 0}, self.st.missing_since)
 
@@ -1088,12 +1136,12 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(set(), self._owned())
 
     def test_frr_only_run_keeps_last_full_report(self):
-        first = self._run(at=1, frr_only=True)
+        first = self._run(at=1, kinds=ANNOUNCEMENTS)
         self.assertEqual({'frr_check': first.to_dict()}, self.st.report)
         full = self._run(at=2)
         self.assertEqual(full.to_dict(), self.st.report)
         for t in (3, 4):
-            check = self._run(at=t, frr_only=True)
+            check = self._run(at=t, kinds=ANNOUNCEMENTS)
             self.assertEqual({**full.to_dict(), 'frr_check': check.to_dict()},
                              state.State.load(self.path).report)
         full = self._run(at=5)

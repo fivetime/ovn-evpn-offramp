@@ -172,3 +172,8 @@ class FakeFrr(base.Backend):
         if prefix not in self.all_networks:
             raise frr.FrrError("% Can't find static route specified")
         self.all_networks.remove(prefix)
+
+
+def mapping(*backends):
+    """Return the backends by the kinds they serve."""
+    return {kind: backend for backend in backends for kind in backend.kinds}
