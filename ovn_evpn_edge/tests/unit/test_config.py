@@ -53,43 +53,45 @@ class TestConfig(unittest.TestCase):
     def test_load_settings(self):
         conf = make_conf_from_text("""
 [edge]
-network_device_mappings = neutron-ext:br-ext
-routed_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
-static_pools = 203.0.113.1/24:br-ext
+external_network_devices = neutron-ext:br-ext
+public_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
+static_gateway_addresses = 203.0.113.1/24:br-ext
 protected_prefixes = 10.0.0.0/8, fc00::/7
 """)
         s = config.load_settings(conf)
         self.assertEqual({'neutron-ext': 'br-ext'}, s.mappings)
         self.assertEqual(
             (ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
-            s.routed_ipv6_prefixes)
-        self.assertEqual((), s.pool_prefixes)
+            s.public_ipv6_prefixes)
+        self.assertEqual((), s.allowed_pool_prefixes)
         self.assertEqual((model.Address('br-ext', '203.0.113.1/24'),),
-                         s.static_pools)
+                         s.static_gateway_addresses)
         self.assertEqual(2, len(s.protected_prefixes))
 
-        # IPv6 static pools are stored in canonical form.
+        # IPv6 static gateway addresses are stored in canonical form.
         s = config.load_settings(make_conf_from_text(
             '[edge]\n'
-            'static_pools = 2001:DB8:0:0:2:1:0:1/96:br-ext\n'))
+            'static_gateway_addresses = 2001:DB8:0:0:2:1:0:1/96:br-ext\n'))
         self.assertEqual(
             (model.Address('br-ext', '2001:db8::2:1:0:1/96'),),
-            s.static_pools)
+            s.static_gateway_addresses)
 
     def test_load_settings_rejects_bad_entries(self):
         for option, entry in (
-                ('network_device_mappings', 'nodevice'),
-                ('network_device_mappings', ':br-ext'),
-                ('network_device_mappings', 'neutron-a:'),
-                ('routed_ipv6_prefixes', '2001:db8::/200'),
-                ('pool_prefixes', '203.0.113.1/24'),  # host bits set
+                ('external_network_devices', 'nodevice'),
+                ('external_network_devices', ':br-ext'),
+                ('external_network_devices', 'neutron-a:'),
+                ('public_ipv6_prefixes', '2001:db8::/200'),
+                ('allowed_pool_prefixes', '203.0.113.1/24'),  # host bits set
                 ('protected_prefixes', 'garbage'),
-                ('static_pools', '203.0.113.1/24'),  # device missing
-                ('static_pools', '2001:db8::1/96'),  # device missing
-                ('static_pools', '203.0.113.1:br-ext'),  # prefix missing
+                # device missing
+                ('static_gateway_addresses', '203.0.113.1/24'),
+                ('static_gateway_addresses', '2001:db8::1/96'),
+                # prefix missing
+                ('static_gateway_addresses', '203.0.113.1:br-ext'),
                 # network and broadcast addresses, not hosts
-                ('static_pools', '203.0.113.0/24:br-ext'),
-                ('static_pools', '203.0.113.255/24:br-ext')):
+                ('static_gateway_addresses', '203.0.113.0/24:br-ext'),
+                ('static_gateway_addresses', '203.0.113.255/24:br-ext')):
             with self.subTest(option=option, entry=entry):
                 conf = make_conf_from_text(
                     '[edge]\n%s = %s\n' % (option, entry))
@@ -104,17 +106,17 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                       '::/0', '192.0.2.0/24'):
             with self.subTest(entry=entry):
                 conf = make_conf_from_text(
-                    '[edge]\nnetwork_device_mappings = net:br-a\n'
-                    'routed_ipv6_prefixes = 2001:db8:2::/48, %s\n' % entry)
+                    '[edge]\nexternal_network_devices = net:br-a\n'
+                    'public_ipv6_prefixes = 2001:db8:2::/48, %s\n' % entry)
                 with self.assertRaises(ValueError) as ctx:
                     config.load_settings(conf)
-                self.assertIn('routed_ipv6_prefixes', str(ctx.exception))
+                self.assertIn('public_ipv6_prefixes', str(ctx.exception))
                 self.assertIn(entry, str(ctx.exception))
                 self.assertIn('global unicast', str(ctx.exception))
 
         # One network cannot be attached to two devices.
         conf = make_conf_from_text(
-            '[edge]\nnetwork_device_mappings = net:br-a, net:br-b\n')
+            '[edge]\nexternal_network_devices = net:br-a, net:br-b\n')
         self.assertRaisesRegex(ValueError, 'net:br-b',
                                config.load_settings, conf)
 
@@ -125,9 +127,10 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 
     def test_load_settings_needs_something_to_manage(self):
         conf = make_conf_from_text(
-            '[edge]\nrouted_ipv6_prefixes = 2001:db8::/48\n')
+            '[edge]\npublic_ipv6_prefixes = 2001:db8::/48\n')
         self.assertRaisesRegex(
-            ValueError, 'network_device_mappings and static_pools',
+            ValueError,
+            'external_network_devices and static_gateway_addresses',
             config.load_settings, conf)
 
     def test_mutable_options(self):
@@ -139,8 +142,9 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         self.assertEqual([], [opt.name for opt in config.ovn_opts
                               if opt.mutable])
         self.assertEqual(
-            {'network_device_mappings', 'routed_ipv6_prefixes',
-             'pool_prefixes', 'static_pools', 'protected_prefixes'},
+            {'external_network_devices', 'public_ipv6_prefixes',
+             'allowed_pool_prefixes', 'static_gateway_addresses',
+             'protected_prefixes'},
             {opt.name for opt in config.edge_opts if opt.mutable})
 
     def test_ovn_option_names(self):

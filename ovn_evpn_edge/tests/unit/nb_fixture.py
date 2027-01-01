@@ -48,28 +48,28 @@ def _default_route(nexthop):
 
 def real_shape():
     routers = []
-    external_ports = {}
+    port_switches = {}
     for name, external, nexthops, internal in ROUTERS:
         ext_port = model.RouterPort('lrp-%s-ext' % name, external)
-        external_ports[ext_port.name] = EXTERNAL_SWITCH
+        port_switches[ext_port.name] = EXTERNAL_SWITCH
         ports = [ext_port]
         # One router port per tenant subnet.
         for i, network in enumerate(internal):
             port = model.RouterPort('lrp-%s-int%d' % (name, i), (network,))
-            external_ports[port.name] = 'neutron-%s-tenant%d' % (name, i)
+            port_switches[port.name] = 'neutron-%s-tenant%d' % (name, i)
             ports.append(port)
         routers.append(model.Router(
             name, tuple(ports),
             tuple(_default_route(n) for n in nexthops)))
-    return model.Snapshot(tuple(routers), external_ports)
+    return model.Snapshot(tuple(routers), port_switches)
 
 
 def settings():
     return model.Settings(
         mappings={EXTERNAL_SWITCH: DEVICE},
-        routed_ipv6_prefixes=(
+        public_ipv6_prefixes=(
             ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
-        pool_prefixes=(),
+        allowed_pool_prefixes=(),
         protected_prefixes=(ipaddress.ip_network('10.0.0.0/8'),
                             ipaddress.ip_network('fc00::/7')),
-        static_pools=())
+        static_gateway_addresses=())

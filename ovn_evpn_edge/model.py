@@ -42,10 +42,10 @@ class Settings:
     """
 
     mappings: dict[str, str]
-    routed_ipv6_prefixes: tuple
-    pool_prefixes: tuple
+    public_ipv6_prefixes: tuple
+    allowed_pool_prefixes: tuple
     protected_prefixes: tuple
-    static_pools: tuple[Address, ...]
+    static_gateway_addresses: tuple[Address, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,12 +78,12 @@ class Router:
 class Snapshot:
     """The part of the OVN NB database the agent looks at.
 
-    ``external_ports`` maps the name of every router port attached to a
+    ``port_switches`` maps the name of every router port attached to a
     Logical_Switch to the name of that switch.
     """
 
     routers: tuple[Router, ...]
-    external_ports: dict[str, str]
+    port_switches: dict[str, str]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -161,9 +161,9 @@ def _accept_pools(gateways, settings, problems):
             problems.add('pool %s on %s: conflicting gateway addresses %s'
                          % (pool, device,
                             ', '.join(str(g) for g in sorted(found))))
-        elif (settings.pool_prefixes and
-              not _within(pool, settings.pool_prefixes)):
-            problems.add('pool %s on %s: not in pool_prefixes'
+        elif (settings.allowed_pool_prefixes and
+              not _within(pool, settings.allowed_pool_prefixes)):
+            problems.add('pool %s on %s: not in allowed_pool_prefixes'
                          % (pool, device))
         elif _overlapping(pool, settings.protected_prefixes):
             problems.add('pool %s on %s: overlaps a protected prefix'
@@ -190,7 +190,7 @@ def _accept_claims(claims, settings, pools, problems):
         # IPv4 tenant networks are never routed, and that is no problem.
         if network.version == 4:
             continue
-        if not _within(network, settings.routed_ipv6_prefixes):
+        if not _within(network, settings.public_ipv6_prefixes):
             continue
         if _overlapping(network, settings.protected_prefixes):
             problems.add('router %s: tenant network %s overlaps a protected '
@@ -250,7 +250,7 @@ def compute_desired(snap, settings):
         external = []
         internal = []
         for port in router.ports:
-            device = settings.mappings.get(snap.external_ports.get(port.name))
+            device = settings.mappings.get(snap.port_switches.get(port.name))
             if device is None:
                 internal.append(port)
             else:
@@ -276,7 +276,7 @@ def compute_desired(snap, settings):
             for iface in _parse_interfaces(port, problems):
                 claims.add((index, router.name, iface.network))
 
-    for static in settings.static_pools:
+    for static in settings.static_gateway_addresses:
         iface = ipaddress.ip_interface(static.cidr)
         pools.add(iface.network)
         gateways[static.device, iface.network].add(iface.ip)
@@ -285,8 +285,8 @@ def compute_desired(snap, settings):
                                                    problems)
     # Also the pools without a gateway, which are not looked at there.
     rejected.update((device, pool) for _, device, pool in next_hops.values()
-                    if settings.pool_prefixes and
-                    not _within(pool, settings.pool_prefixes))
+                    if settings.allowed_pool_prefixes and
+                    not _within(pool, settings.allowed_pool_prefixes))
 
     accepted, contested = _accept_claims(claims, settings, pools, problems)
     routes = _build_routes(accepted, next_hops, rejected, problems)

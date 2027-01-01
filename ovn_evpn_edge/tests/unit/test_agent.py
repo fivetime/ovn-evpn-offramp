@@ -33,7 +33,7 @@ DEVICE = nb_fixture.DEVICE
 D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
 EMPTY = model.Snapshot((), {})
 MAPPING = '%s:%s' % (nb_fixture.EXTERNAL_SWITCH, DEVICE)
-TENANT = ', '.join(map(str, nb_fixture.settings().routed_ipv6_prefixes))
+TENANT = ', '.join(map(str, nb_fixture.settings().public_ipv6_prefixes))
 NEW_TENANT = '2001:db8:5::/48'
 NEW_SUBNET = '2001:db8:5:1::/64'
 
@@ -51,9 +51,9 @@ def config_text(**options):
         'ovn': {'ovn_nb_connection': 'tcp:127.0.0.1:1',
                 'ovn_nb_private_key': None, 'ovn_nb_certificate': None,
                 'ovn_nb_ca_cert': None},
-        'edge': {'network_device_mappings': MAPPING,
-                 'routed_ipv6_prefixes': TENANT,
-                 'static_pools': None,
+        'edge': {'external_network_devices': MAPPING,
+                 'public_ipv6_prefixes': TENANT,
+                 'static_gateway_addresses': None,
                  'protected_prefixes': '10.0.0.0/8, fc00::/7'}}
     lines = []
     for group, defaults in values.items():
@@ -212,9 +212,9 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual(8, len(report.would_add))
         self.assertEqual([], self._writes())
 
-    def test_static_pool_device_is_managed(self):
+    def test_static_gateway_address_device_is_managed(self):
         report = self._agent(
-            static_pools='192.0.2.1/24:br-static').reconcile_once()
+            static_gateway_addresses='192.0.2.1/24:br-static').reconcile_once()
         self.assertEqual([], report.errors)
         self.assertIn(model.Address('br-static', '192.0.2.1/24'),
                       self.k.all_addresses)
@@ -237,7 +237,7 @@ class TestReconcileOnce(AgentTestCase):
             (dataclasses.replace(
                 first, ports=first.ports + (port,),
                 static_routes=first.static_routes + (route,)), *others),
-            {**self.nb.snap.external_ports,
+            {**self.nb.snap.port_switches,
              'lrp-pool': nb_fixture.EXTERNAL_SWITCH})
         report = a.reconcile_once(frr_only=True)
         self.assertTrue(report.nb_synced)
@@ -393,7 +393,7 @@ class TestReload(AgentTestCase):
     def test_reload_picks_up_new_tenant_prefix(self):
         self.nb.snap = with_subnet(self.nb.snap, '2001:db8:5:1::1/64')
         a = self._converged()
-        self._configure(routed_ipv6_prefixes='%s, %s' % (TENANT, NEW_TENANT))
+        self._configure(public_ipv6_prefixes='%s, %s' % (TENANT, NEW_TENANT))
         a.reload()
         self.assertEqual({NEW_SUBNET}, {route.dst for route in
                                         self.k.all_routes - D.routes})
@@ -410,7 +410,7 @@ class TestReload(AgentTestCase):
     def test_reload_with_bad_config_keeps_old_settings(self):
         a = self._converged()
         before = a.reconcile_once()
-        self._configure(routed_ipv6_prefixes='garbage')
+        self._configure(public_ipv6_prefixes='garbage')
         with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
             a.reload()
         self.assertIn('garbage', logs.output[0])
@@ -422,11 +422,11 @@ class TestReload(AgentTestCase):
         before = a.options
         new = {'mode': 'enforce', 'reconcile_interval': 7,
                'frr_reconcile_interval': 3, 'removal_hold_time': 1}
-        for bad in ({'routed_ipv6_prefixes': 'garbage'},
+        for bad in ({'public_ipv6_prefixes': 'garbage'},
                     {'reconcile_interval': 0},
                     {'mode': 'delete-everything'},
                     # Nothing left to manage: the agent would not start.
-                    {'network_device_mappings': None}):
+                    {'external_network_devices': None}):
             with self.subTest(bad=bad):
                 self._configure(**{**new, **bad})
                 with self.assertLogs('ovn_evpn_edge.agent', 'ERROR'):
@@ -473,7 +473,7 @@ class TestReload(AgentTestCase):
         # A prefix protected while the NB is away must not be restored.
         a = self._converged()
         self.nb.synced_value = False
-        self._configure(routed_ipv6_prefixes='2001:db8:ffff::/48')
+        self._configure(public_ipv6_prefixes='2001:db8:ffff::/48')
         a.reload()
         self.k.wipe()
         a.reconcile_once()
@@ -674,7 +674,7 @@ class TestLoop(AgentTestCase):
 class TestOptions(AgentTestCase):
 
     def test_devices(self):
-        a = self._agent(static_pools='192.0.2.1/24:br-static')
+        a = self._agent(static_gateway_addresses='192.0.2.1/24:br-static')
         self.assertEqual({DEVICE, 'br-static'}, a.options.devices)
         self.assertIn(ipaddress.ip_network('10.0.0.0/8'),
                       a.options.settings.protected_prefixes)

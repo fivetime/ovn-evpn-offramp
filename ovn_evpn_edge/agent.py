@@ -62,7 +62,8 @@ class Options:
     def devices(self):
         """The names of the devices the agent may touch."""
         return (set(self.settings.mappings.values()) |
-                {pool.device for pool in self.settings.static_pools})
+                {address.device for address
+                 in self.settings.static_gateway_addresses})
 
     @property
     def guard_gap(self):

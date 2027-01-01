@@ -79,9 +79,9 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual((), d.problems)
 
     def test_ipv4_tenant_subnets_never_routed(self):
-        # Even when IPv4 networks are listed as tenant prefixes.
-        conf = settings(routed_ipv6_prefixes=(
-            nb_fixture.settings().routed_ipv6_prefixes +
+        # Even when IPv4 networks are listed in public_ipv6_prefixes.
+        conf = settings(public_ipv6_prefixes=(
+            nb_fixture.settings().public_ipv6_prefixes +
             networks('192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')))
         d = compute(conf=conf)
         self.assertEqual({R1, R2}, d.routes)
@@ -90,9 +90,9 @@ class TestComputeDesired(unittest.TestCase):
 
     def test_router_on_unmapped_switch_ignored(self):
         snap = nb_fixture.real_shape()
-        ports = dict(snap.external_ports)
+        ports = dict(snap.port_switches)
         ports['lrp-r1-ext'] = 'neutron-other'
-        snap = dataclasses.replace(snap, external_ports=ports)
+        snap = dataclasses.replace(snap, port_switches=ports)
         d = compute(snap)
         self.assertEqual({R2}, d.routes)
         self.assertEqual({A4, A4B, A6}, d.addresses)
@@ -109,15 +109,15 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({R2}, d.routes)
         self.assertEqual((), d.problems)
 
-    def test_empty_routed_ipv6_prefixes_means_no_tenant_routes(self):
-        d = compute(conf=settings(routed_ipv6_prefixes=()))
+    def test_empty_public_ipv6_prefixes_means_no_tenant_routes(self):
+        d = compute(conf=settings(public_ipv6_prefixes=()))
         self.assertEqual(frozenset(), d.routes)
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual((), d.problems)
 
     def test_tenant_prefix_overlapping_protected_rejected(self):
-        conf = settings(routed_ipv6_prefixes=(
-            nb_fixture.settings().routed_ipv6_prefixes + networks('fc00::/7')))
+        conf = settings(public_ipv6_prefixes=(
+            nb_fixture.settings().public_ipv6_prefixes + networks('fc00::/7')))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r1-int1',
                          'fd00:1::1/64')
         d = compute(snap, conf)
@@ -128,7 +128,7 @@ class TestComputeDesired(unittest.TestCase):
 
     def test_tenant_prefix_overlapping_pool_rejected(self):
         conf = settings(
-            routed_ipv6_prefixes=networks('2001:db8:ef28:2a00::/64'))
+            public_ipv6_prefixes=networks('2001:db8:ef28:2a00::/64'))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r1-int1',
                          '2001:db8:ef28:2a00:2:1:5:1/112')
         d = compute(snap, conf)
@@ -161,8 +161,8 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({R2}, d.routes)
         self.assertEqual({R1}, d.contested)
 
-    def test_pool_outside_pool_prefixes_rejected(self):
-        conf = settings(pool_prefixes=networks(N4, N6))
+    def test_pool_outside_the_allowed_prefixes_rejected(self):
+        conf = settings(allowed_pool_prefixes=networks(N4, N6))
         d = compute(conf=conf)
         self.assertEqual({A4, A6}, d.addresses)
         self.assertEqual({N4, N6}, d.networks)
@@ -170,7 +170,7 @@ class TestComputeDesired(unittest.TestCase):
         self.assertIn(N4B, d.problems[0])
 
         # IPv4 ranges only: the IPv6 pool is outside them as well.
-        d = compute(conf=settings(pool_prefixes=networks(N4)))
+        d = compute(conf=settings(allowed_pool_prefixes=networks(N4)))
         self.assertEqual({A4}, d.addresses)
         self.assertEqual({N4}, d.networks)
         # Its next hops cannot be reached, so there are no routes either.
@@ -179,13 +179,13 @@ class TestComputeDesired(unittest.TestCase):
             self.assertTrue(any(route.dst in p and N6 in p
                                 for p in d.problems), d.problems)
 
-    def test_no_route_through_a_pool_outside_pool_prefixes(self):
+    def test_no_route_through_a_disallowed_pool(self):
         # Not even if no router has a gateway in the pool.
         snap = nb_fixture.real_shape()
         for router in snap.routers:
             snap = edit_router(snap, router.name, static_routes=())
         self.assertEqual({R1, R2}, compute(snap).routes)
-        d = compute(snap, settings(pool_prefixes=networks(N4)))
+        d = compute(snap, settings(allowed_pool_prefixes=networks(N4)))
         self.assertEqual(frozenset(), d.routes)
         self.assertEqual(2, len(d.problems))
 
@@ -193,7 +193,7 @@ class TestComputeDesired(unittest.TestCase):
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r3-int0',
                          '2001:db8:ef28:2a00:2:2:1:1/113')
         self.assertEqual(2, len(compute(snap).contested))
-        d = compute(snap, settings(pool_prefixes=networks(N4)))
+        d = compute(snap, settings(allowed_pool_prefixes=networks(N4)))
         self.assertEqual(frozenset(), d.contested)
 
     def test_pool_overlapping_protected_rejected(self):
@@ -221,16 +221,16 @@ class TestComputeDesired(unittest.TestCase):
             model.StaticRoute('0.0.0.0/0', '203.0.113.1', False),))
         self.assertEqual({A4, A6}, compute(snap).addresses)
 
-    def test_static_pool_added_like_a_pool(self):
+    def test_static_gateway_address_counts_as_a_pool(self):
         static = model.Address(DEVICE, '192.0.2.1/24')
-        d = compute(conf=settings(static_pools=(static,)))
+        d = compute(conf=settings(static_gateway_addresses=(static,)))
         self.assertEqual({A4, A4B, A6, static}, d.addresses)
         self.assertEqual({N4, N4B, N6, '192.0.2.0/24'}, d.networks)
         self.assertEqual((), d.problems)
 
-    def test_static_pool_conflicting_with_nb_drops_prefix(self):
+    def test_static_gateway_address_conflicting_with_nb_drops_pool(self):
         static = model.Address(DEVICE, '203.0.113.9/24')
-        d = compute(conf=settings(static_pools=(static,)))
+        d = compute(conf=settings(static_gateway_addresses=(static,)))
         self.assertEqual({A4, A6}, d.addresses)
         self.assertEqual({N4, N6}, d.networks)
         self.assertEqual(1, len(d.problems))
@@ -278,8 +278,8 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({R1, R2}, compute(snap).routes)
 
     def test_link_local_ignored(self):
-        conf = settings(routed_ipv6_prefixes=(
-            nb_fixture.settings().routed_ipv6_prefixes +
+        conf = settings(public_ipv6_prefixes=(
+            nb_fixture.settings().public_ipv6_prefixes +
             networks('fe80::/10')))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r3-int0',
                          'fe80::1/64')

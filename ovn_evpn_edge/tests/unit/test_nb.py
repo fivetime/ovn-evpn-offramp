@@ -74,7 +74,7 @@ class TestBuildSnapshot(unittest.TestCase):
             types.SimpleNamespace(name='vm', type='', options={}))
         snap = nb.build_snapshot([r], [ext_switch, tenant_switch])
         self.assertEqual({'lrp-ext': 'neutron-ext',
-                          'lrp-int': 'neutron-tenant'}, snap.external_ports)
+                          'lrp-int': 'neutron-tenant'}, snap.port_switches)
         self.assertEqual(
             (model.StaticRoute('0.0.0.0/0', '100.64.0.1', True),
              model.StaticRoute('10.9.0.0/24', '192.168.0.9', False)),
@@ -97,7 +97,7 @@ class TestBuildSnapshot(unittest.TestCase):
                 [route(s.ip_prefix, s.nexthop, EXT_GW)
                  for s in r.static_routes]))
             for p in r.ports:
-                name = fixture.external_ports[p.name]
+                name = fixture.port_switches[p.name]
                 switches.setdefault(name, switch(name)).ports.append(
                     router_lsp(p.name))
         desired = model.compute_desired(
@@ -120,7 +120,7 @@ class TestBuildSnapshot(unittest.TestCase):
         not_router = types.SimpleNamespace(
             name='lsp2', type='', options={'router-port': 'lrp-x'})
         snap = nb.build_snapshot([], [switch('s', lsp, not_router)])
-        self.assertEqual({}, snap.external_ports)
+        self.assertEqual({}, snap.port_switches)
 
     def test_is_ext_gw_only_literal_true(self):
         for ids in ({'neutron:is_ext_gw': 'True'}, {'neutron:is_ext_gw': ''},
@@ -135,7 +135,7 @@ class TestBuildSnapshot(unittest.TestCase):
                     switch('a', router_lsp('lrp'))]
         for order in (switches, switches[::-1]):
             self.assertEqual({'lrp': 'a'},
-                             nb.build_snapshot([], order).external_ports)
+                             nb.build_snapshot([], order).port_switches)
 
     def test_row_order_does_not_matter(self):
         ports = [port('p2', '10.0.0.1/24', 'fd00::1/64'), port('p1')]

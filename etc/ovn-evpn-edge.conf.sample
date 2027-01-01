@@ -58,13 +58,13 @@ ovn_nb_ca_cert = /etc/ovn-evpn-edge/ca.crt
 
 
 [edge]
-# The agent only touches the devices named in network_device_mappings and
-# static_pools; at least one of the two must be set. Lists are separated by
-# commas.
+# The agent only touches the devices named in external_network_devices and
+# static_gateway_addresses; at least one of the two must be set. Lists are
+# separated by commas.
 
 # <network>:<device>: an external network, by the name of its Logical_Switch
 # in the OVN NB database, and the device of the gateway that is attached to it.
-network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
+external_network_devices = neutron-00000000-0000-0000-0000-000000000000:br-ext
 
 # Public (global unicast) IPv6 ranges that you hand out to tenants. A tenant
 # subnet gets a route on the gateway only if it lies inside one of them.
@@ -72,16 +72,16 @@ network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
 # out. IPv4 and unique local (ULA) ranges are rejected: such subnets are
 # never routed, so tenants may overlap them freely. Empty means that no
 # tenant route is added.
-routed_ipv6_prefixes = 2001:db8:2::/48
+public_ipv6_prefixes = 2001:db8:2::/48
 
 # Networks that the address pools must belong to. Empty means that the
 # external networks in the OVN NB database are trusted.
-pool_prefixes = 198.51.100.0/24, 203.0.113.0/24, 2001:db8:1::/48
+allowed_pool_prefixes = 198.51.100.0/24, 203.0.113.0/24, 2001:db8:1::/48
 
 # <gateway address>/<prefix length>:<device>, for address pools that no router
 # has an address in, for example those only used for floating IPs. The OVN NB
 # database does not show them.
-static_pools = 203.0.113.1/24:br-ext
+static_gateway_addresses = 203.0.113.1/24:br-ext
 
 # Networks never to be touched. This must list the management and underlay
 # ranges of the gateway itself: any address, route or BGP network that

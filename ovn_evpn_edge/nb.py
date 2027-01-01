@@ -81,14 +81,14 @@ def build_snapshot(routers, switches):
     The result does not depend on the order of the rows. A router port that
     several switches refer to belongs to the first of them by name.
     """
-    external_ports = {}
+    port_switches = {}
     for switch in sorted(switches, key=lambda row: row.name):
         for port in switch.ports:
             router_port = port.options.get('router-port')
             if port.type == 'router' and router_port:
-                external_ports.setdefault(router_port, switch.name)
+                port_switches.setdefault(router_port, switch.name)
     return model.Snapshot(_sorted(_build_router(row) for row in routers),
-                          external_ports)
+                          port_switches)
 
 
 class _NbIdl(connection.OvsdbIdl):

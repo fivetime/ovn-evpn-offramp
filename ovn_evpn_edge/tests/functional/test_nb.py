@@ -278,4 +278,4 @@ class TestNbClient(unittest.TestCase):
                          'callback for a column that is not used')
         update(options=['map', [['router-port', 'lrp-other']]])
         self.assertTrue(wait_for(lambda: self.changes == 2))
-        self.assertIn('lrp-other', self.client.snapshot().external_ports)
+        self.assertIn('lrp-other', self.client.snapshot().port_switches)

@@ -73,13 +73,13 @@ ovn_opts = [
 ]
 
 edge_opts = [
-    cfg.ListOpt('network_device_mappings',
+    cfg.ListOpt('external_network_devices',
                 default=[],
                 mutable=True,
                 help='List of <network>:<device> entries: the external '
                      'network (name of the Logical_Switch in the OVN NB '
                      'database) and the gateway device attached to it.'),
-    cfg.ListOpt('routed_ipv6_prefixes',
+    cfg.ListOpt('public_ipv6_prefixes',
                 default=[],
                 mutable=True,
                 help='Public (global unicast) IPv6 ranges you hand out to '
@@ -87,12 +87,12 @@ edge_opts = [
                      'only if it lies inside one of them. IPv4 and unique '
                      'local (ULA) ranges are rejected. Empty means no '
                      'tenant route is added.'),
-    cfg.ListOpt('pool_prefixes',
+    cfg.ListOpt('allowed_pool_prefixes',
                 default=[],
                 mutable=True,
                 help='Networks the address pools must belong to. Empty means '
                      'the OVN NB database is trusted.'),
-    cfg.ListOpt('static_pools',
+    cfg.ListOpt('static_gateway_addresses',
                 default=[],
                 mutable=True,
                 help='List of <gateway address>/<prefix length>:<device> '
@@ -134,10 +134,10 @@ def _parse_mappings(values):
         network, _, device = entry.rpartition(':')
         network, device = network.strip(), device.strip()
         if not network or not device:
-            raise _bad_entry('network_device_mappings', entry,
+            raise _bad_entry('external_network_devices', entry,
                              'expected <network>:<device>')
         if mappings.setdefault(network, device) != device:
-            raise _bad_entry('network_device_mappings', entry,
+            raise _bad_entry('external_network_devices', entry,
                              'the network is already mapped to %s'
                              % mappings[network])
     return mappings
@@ -159,38 +159,38 @@ def _parse_prefixes(option, values):
 GLOBAL_UNICAST = ipaddress.ip_network('2000::/3')
 
 
-def _parse_routed_ipv6_prefixes(values):
-    prefixes = _parse_prefixes('routed_ipv6_prefixes', values)
+def _parse_public_ipv6_prefixes(values):
+    prefixes = _parse_prefixes('public_ipv6_prefixes', values)
     for prefix in prefixes:
         if prefix.version != 6 or not prefix.subnet_of(GLOBAL_UNICAST):
-            raise _bad_entry('routed_ipv6_prefixes', prefix,
+            raise _bad_entry('public_ipv6_prefixes', prefix,
                              'not global unicast IPv6 (%s)' % GLOBAL_UNICAST)
     return prefixes
 
 
-def _parse_static_pools(values):
-    pools = []
+def _parse_static_gateway_addresses(values):
+    addresses = []
     for entry in _entries(values):
         # IPv6 addresses contain colons, the device is after the last one.
         cidr, _, device = entry.rpartition(':')
         cidr, device = cidr.strip(), device.strip()
         if '/' not in cidr or not device or '/' in device:
-            raise _bad_entry('static_pools', entry,
+            raise _bad_entry('static_gateway_addresses', entry,
                              'expected <address>/<prefix length>:<device>')
         try:
             iface = ipaddress.ip_interface(cidr)
         except ValueError as e:
-            raise _bad_entry('static_pools', entry, e) from e
+            raise _bad_entry('static_gateway_addresses', entry, e) from e
         network = iface.network
         # /31, /32, /127 and /128 have no network or broadcast address.
         if network.num_addresses > 2 and (
                 iface.ip == network.network_address or
                 (iface.version == 4 and
                  iface.ip == network.broadcast_address)):
-            raise _bad_entry('static_pools', entry,
+            raise _bad_entry('static_gateway_addresses', entry,
                              'not a host address of its network')
-        pools.append(model.Address(device, iface.compressed))
-    return tuple(pools)
+        addresses.append(model.Address(device, iface.compressed))
+    return tuple(addresses)
 
 
 def load_settings(conf):
@@ -201,14 +201,17 @@ def load_settings(conf):
     """
     edge = conf.edge
     settings = model.Settings(
-        mappings=_parse_mappings(edge.network_device_mappings),
-        routed_ipv6_prefixes=_parse_routed_ipv6_prefixes(
-            edge.routed_ipv6_prefixes),
-        pool_prefixes=_parse_prefixes('pool_prefixes', edge.pool_prefixes),
+        mappings=_parse_mappings(edge.external_network_devices),
+        public_ipv6_prefixes=_parse_public_ipv6_prefixes(
+            edge.public_ipv6_prefixes),
+        allowed_pool_prefixes=_parse_prefixes('allowed_pool_prefixes',
+                                              edge.allowed_pool_prefixes),
         protected_prefixes=_parse_prefixes('protected_prefixes',
                                            edge.protected_prefixes),
-        static_pools=_parse_static_pools(edge.static_pools))
-    if not settings.mappings and not settings.static_pools:
-        raise ValueError('[edge] network_device_mappings and static_pools '
-                         'are both empty, there is nothing to manage')
+        static_gateway_addresses=_parse_static_gateway_addresses(
+            edge.static_gateway_addresses))
+    if not settings.mappings and not settings.static_gateway_addresses:
+        raise ValueError('[edge] external_network_devices and '
+                         'static_gateway_addresses are both empty, there is '
+                         'nothing to manage')
     return settings

@@ -118,16 +118,16 @@ ovn_nb_private_key / ovn_nb_certificate / ovn_nb_ca_cert = …
 
 [edge]
 # 外部网络(NB 里的 Logical_Switch 名)对应网关上的设备
-network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
+external_network_devices = neutron-00000000-0000-0000-0000-000000000000:br-ext
 # 允许加路由的租户 IPv6 网段;空 = 不加任何租户路由
 # (租户建子网时网段是自己填的,不设限就能把别人的网段引到自己的路由器;
 #  12-31 核对:现网 Neutron 策略没有限制子网网段,也没有默认子网池)
-routed_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
+public_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
 # 允许管理的地址池范围;空 = 信任 NB(外部网络只有管理员能建)
-pool_prefixes =
+allowed_pool_prefixes =
 # 一台路由器都没有、只发浮动 IP 的地址池,NB 里看不到,在这里写
 # "网关地址/前缀:设备",如 203.0.113.1/24:br-ext
-static_pools =
+static_gateway_addresses =
 # 绝不触碰的范围(底层网、上联);与之重叠的地址/路由一律拒绝
 # (loopback 100.64.0.14/32 不用写:它不是 agent 加的,本来就不会被碰)
 protected_prefixes = 10.0.0.0/8, fc00::/7
@@ -144,7 +144,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 
 一个纯函数 `compute_desired(NB 快照, 配置)`,不碰内核,结果是三个集合。
 
-**外部口**:外部网络(`network_device_mappings` 里的 Logical_Switch)上类型为
+**外部口**:外部网络(`external_network_devices` 里的 Logical_Switch)上类型为
 `router` 的端口,其 `router-port` 指向的路由器口。只处理这些路由器。
 
 **① 地址池网关地址**:对每个外部口的每个 `networks` 项,取前缀 P;在同一台
@@ -155,7 +155,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 `networks` 项的网段 N,依次过滤:
 
 1. N 是 IPv4 → 跳过(IPv4 租户子网一律不加路由,不读 `snat` 行);
-2. N 不在 `routed_ipv6_prefixes` 内 → 跳过;`routed_ipv6_prefixes` 只接受全球单播 IPv6,配置里写了 ULA、链路本地等非全球单播网段会在加载时报错。网关只路由公网 IPv6:租户的 ULA 子网不加路由,彼此重叠与网关无关;
+2. N 不在 `public_ipv6_prefixes` 内 → 跳过;`public_ipv6_prefixes` 只接受全球单播 IPv6,配置里写了 ULA、链路本地等非全球单播网段会在加载时报错。网关只路由公网 IPv6:租户的 ULA 子网不加路由,彼此重叠与网关无关;
 3. N 与 `protected_prefixes` 或任一地址池前缀重叠 → 跳过并报错;
 4. N 与另一台路由器声明的网段相同或重叠(有争议)→ 谁都不能因此得到新路由,
    报错。但 agent 已经加过的那条路由冻结:原样保留,不删、不改下一跳、不计
@@ -165,20 +165,20 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
    按正常流程删除。
 
 通过的生成路由 `N via <该路由器同地址族的外部地址> dev <设备>`。下一跳所在的
-地址池如果被拒绝(不在 `pool_prefixes` 内,或网关地址冲突),这条路由也不加,
+地址池如果被拒绝(不在 `allowed_pool_prefixes` 内,或网关地址冲突),这条路由也不加,
 并报错。
 
 **③ 浮动 IP 和路由器公网地址**:不需要任何动作。它们都在 ① 的直连网段里,
 按 ARP 直接送达;agent 不订阅 `NAT` 表。没有启用 SNAT 的路由器,IPv4 租户
 网段在网关上没有路由,流量自然进不去,不需要专门处理。
 只有一种情况 NB 里看不到:地址池里一台路由器都没有、只发浮动 IP。这种池在
-`static_pools` 里写一行(如 `203.0.113.1/24:br-ext`),按 ① 同样处理。
+`static_gateway_addresses` 里写一行(如 `203.0.113.1/24:br-ext`),按 ① 同样处理。
 
 **④ BGP 宣告**:① 的每个前缀 P 生成一条 `network`。
 如果 FRR 里已有不属于 agent 的 `network` 语句覆盖了它(相等或更大的汇总),
 就不再宣告。租户子网路由(②)不单独宣告,依靠 frr.conf 里现有的汇总。
 
-所有 ①④ 还要通过 `pool_prefixes`(非空时)和 `protected_prefixes` 检查。
+所有 ①④ 还要通过 `allowed_pool_prefixes`(非空时)和 `protected_prefixes` 检查。
 
 用当前集群数据代入,结果正好等于现在手工配置的内容:三个网关地址、两条
 IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
@@ -263,7 +263,7 @@ release notes;对应单测。
 ### 6.7 测试
 
 - `model.py`:用从 the cluster NB 导出的真实形态数据做固定样例(7 台路由器、
-  双栈、IPv4 租户子网不加路由、`static_pools`、重叠网段、落入保护范围)。
+  双栈、IPv4 租户子网不加路由、`static_gateway_addresses`、重叠网段、落入保护范围)。
 - `reconciler.py`:假的内核和 FRR 后端,覆盖先加后删、只删自己的、三种删除
   保护、observe 模式零写入、进程重启前后内核和 FRR 零变化、SIGHUP 重读配置。
 - `kernel.py`、`frr.py`:在网络命名空间里做功能测试(需要 root),沿用原仓库
@@ -305,7 +305,7 @@ release notes;对应单测。
 
 ## 9. 已按建议处理、可推翻的两点
 
-1. 纯浮动 IP 池用 `static_pools` 一行配置(6.3 ③),不做逐个主机路由和 /32
+1. 纯浮动 IP 池用 `static_gateway_addresses` 一行配置(6.3 ③),不做逐个主机路由和 /32
    宣告。
 2. 这一版按单网关做,不为 ECMP 预留任何代码。agent 无状态,多网关时每台各跑
    一份即可。
