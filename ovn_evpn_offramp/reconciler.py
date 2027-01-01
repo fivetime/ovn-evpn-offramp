@@ -44,6 +44,14 @@ Only time in which the guards were evaluated counts for both waits: after
 a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
 they start over. They hold wall clock times, so that they survive a restart,
 but are moved along when the wall clock is set.
+
+What the agent has added is recorded at once, before it goes on, so that
+little is lost if it is killed. While the state file cannot be saved, nothing
+is added that is not in it yet and nothing is deleted.
+
+A run can be told to stop. It then ends before the next change, but never in
+the middle of one: a route that has to be removed for another one is not left
+out.
 """
 
 import collections
@@ -83,7 +91,8 @@ class Report:
     parts that were not or could not be listed. ``manual`` has what the agent
     would delete if it were allowed to delete that kind. ``contested`` has the
     routes of the agent that only stay because several routers claim the
-    destination.
+    destination. ``incomplete`` says why the run has not done all it should
+    have, None if it has.
     """
 
     time: float
@@ -102,6 +111,7 @@ class Report:
     problems: list[str] = dataclasses.field(default_factory=list)
     desired: dict | None = None
     actual: dict = dataclasses.field(default_factory=dict)
+    incomplete: str | None = None
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -212,13 +222,22 @@ class Reconciler:
         # By the kinds of a partial run, as such a run does not see
         # everything; None for full runs.
         self._logged = {}
-        # Whether the current run has called a backend to change something.
+        # Whether the state file could not be saved the last time.
+        self._save_failed = False
+        # About the current run: whether it has called a backend to change
+        # something, whether it may add what is not in the state file yet, and
+        # why it has to end, None if it has not.
         self._wrote = False
+        self._can_record = True
+        self._end_reason = None
+        self._should_stop = None
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
             bulk_hold_time=600, automatic_removal=base.KINDS, kinds=None,
-            guard_gap=GUARD_GAP):
+            guard_gap=GUARD_GAP, should_stop=lambda: False):
         """Reconcile once and save the state file.
+
+        The file is also saved after each object that becomes the agent's.
 
         A partial run that has written nothing to a backend does not save it
         again only to record that it took place.
@@ -252,6 +271,9 @@ class Reconciler:
         :param guard_gap: seconds without an evaluation of the delete guards
                           after which their timers start over; must be longer
                           than the interval between runs.
+        :param should_stop: called before every listing and every change. Once
+                            it returns True, nothing else is looked at or
+                            changed, and the report is marked incomplete.
         :returns: a Report. The state file has that of the last full run,
                   which is one with kinds=None, and under 'partial' the last
                   one of the later partial runs for each set of kinds, by
@@ -268,6 +290,9 @@ class Reconciler:
             raise ValueError('automatic removal: %s' % reason)
         partial = None if full else '+'.join(sorted(kinds))
         self._wrote = False
+        self._can_record = True
+        self._end_reason = None
+        self._should_stop = should_stop
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
         # Read together with the time, before anything that takes long.
@@ -275,6 +300,12 @@ class Reconciler:
         if self.state.load_error:
             report.errors.append('state file not usable, nothing in it is '
                                  'owned any more: %s' % self.state.load_error)
+        if enforce and self._save_failed and not self._save(report):
+            # Else one more object would be added in every run that the agent
+            # may not know of after a restart.
+            self._can_record = False
+            report.incomplete = ('only restoring objects, the state file '
+                                 'cannot be saved')
         if desired is not None:
             report.problems.extend(desired.problems)
             report.desired = {kind: _texts(getattr(desired, kind))
@@ -296,7 +327,8 @@ class Reconciler:
         failed_swaps = {}
         failed = self._add_missing(wanted, actual, enforce, failed_swaps,
                                    report)
-        if deletable and desired is not None and nb_synced:
+        if (deletable and desired is not None and nb_synced and
+                self._can_record and not self._has_to_end()):
             unwanted = [(kind, obj) for kind in reversed(base.KINDS)
                         for obj in sorted(self._owned(kind) - wanted[kind],
                                           key=repr)
@@ -308,7 +340,8 @@ class Reconciler:
                 self._start_guards(report.time, clock_offset, guard_gap)
                 if self._delete_unwanted(unwanted, manual, wanted, actual,
                                          devices, deletable, hold_time,
-                                         bulk_hold_time, report):
+                                         bulk_hold_time, report) and (
+                        not self._has_to_end()):
                     # What was in the way of an addition may be gone.
                     failed = self._add_missing(wanted, actual, enforce,
                                                failed_swaps, report)
@@ -327,9 +360,17 @@ class Reconciler:
             self._forget_stale_timers()
         if desired is not None:
             self._report_unannounced(desired, actual, report)
+        if self._end_reason:
+            report.incomplete = self._end_reason
 
         self._finish(report, partial)
         return report
+
+    def _has_to_end(self):
+        """Whether nothing else may be looked at or changed in this run."""
+        if self._end_reason is None and self._should_stop():
+            self._end_reason = 'told to stop'
+        return self._end_reason is not None
 
     def _owned(self, kind):
         return getattr(self.state, kind)
@@ -348,6 +389,8 @@ class Reconciler:
         for device in sorted(devices):
             listed = {}
             for kind in scoped:
+                if self._has_to_end():
+                    return actual
                 backend = self.backends[kind]
                 try:
                     listed[kind] = backend.list(kind, device)
@@ -363,6 +406,8 @@ class Reconciler:
         for kind in kinds:
             if kind in scoped:
                 continue
+            if self._has_to_end():
+                break
             backend = self.backends[kind]
             try:
                 actual.set_part(kind, None, backend.list(kind, None))
@@ -440,7 +485,11 @@ class Reconciler:
         attempt = dataclasses.replace(report, conflicts=[], errors=[])
         for kind in base.KINDS:
             for obj in sorted(wanted[kind], key=repr):
+                if self._has_to_end():
+                    return attempt
                 if not actual.listed(kind, obj):
+                    continue
+                if not self._can_record and obj not in self._owned(kind):
                     continue
                 if kind == 'routes':
                     self._add_route(obj, actual, enforce, failed_swaps,
@@ -488,17 +537,13 @@ class Reconciler:
             there = self._add(backend.replace, 'routes', route, actual, report)
         else:
             swap = dataclasses.replace(report, conflicts=[], errors=[])
+            # Not ended in between, or there might be no route at all.
             there = self._swap_route(*others, route, actual, swap)
             report.conflicts.extend(swap.conflicts)
             report.errors.extend(swap.errors)
             if not there:
                 failed_swaps[route] = swap
         if there:
-            # This is now the only route to the destination, so any other one
-            # we own is gone. Restoring it later would undo the change.
-            for other in {other for other in self.state.routes
-                          if other.dst == route.dst and other != route}:
-                self.state.routes.discard(other)
             for other in others:
                 actual.discard('routes', other)
 
@@ -543,7 +588,9 @@ class Reconciler:
         """Add an object that was not there when we looked.
 
         It becomes ours only if this has created it: somebody else may have
-        added the same one in the meantime.
+        added the same one in the meantime. That is saved at once, but not
+        before: a record of what the agent has not added could later delete
+        what somebody else has. If it cannot be saved, the run has to end.
 
         :param add: the method of the backend that does it.
         :returns: whether the object is there now.
@@ -558,9 +605,34 @@ class Reconciler:
             report.errors.append('%s: %s' % (_text(obj), e))
             return False
         actual.add(kind, obj)
+        owned = self._owned(kind)
+        before = set(owned)
         if created:
-            self._owned(kind).add(obj)
+            owned.add(obj)
             report.added.append(_text(obj))
+        if kind == 'routes':
+            # This is now the only route to the destination, so any other one
+            # we own is gone. Restoring it later would undo the change.
+            owned.difference_update([other for other in owned
+                                     if other.dst == obj.dst and other != obj])
+        if owned != before and not self._save(report):
+            self._end_reason = 'the state file cannot be saved'
+        return True
+
+    def _save(self, report):
+        """Save the state file, which still has the last report.
+
+        :returns: whether that has worked; if not, it is reported.
+        """
+        try:
+            self.state.save()
+        except Exception as e:
+            self._save_failed = True
+            error = 'cannot save the state file: %s' % e
+            if error not in report.errors:
+                report.errors.append(error)
+            return False
+        self._save_failed = False
         return True
 
     # Deleting
@@ -657,6 +729,8 @@ class Reconciler:
                                    'installed: %s' % (_text(obj),
                                                       _text(awaited)))
                 continue
+            if self._has_to_end():
+                break
             self._wrote = True
             try:
                 self.backends[kind].remove(kind, obj)
@@ -814,17 +888,14 @@ class Reconciler:
         for name in _LOGGED:
             getattr(report, name).sort()
         self._store(report, partial)
-        try:
-            # needs_save() also knows of what an earlier run could not save.
-            if partial is None or self._wrote or self.state.needs_save():
-                self.state.save()
-        except Exception as e:
+        # needs_save() also knows of what an earlier run could not save.
+        if not (partial is None or self._wrote or
+                self.state.needs_save()) or self._save(report):
+            self.state.load_error = None
+        else:
             # Whatever it is, what was done must still be reported.
-            report.errors.append('cannot save the state file: %s' % e)
             report.errors.sort()
             self._store(report, partial)
-        else:
-            self.state.load_error = None
         logged = self._logged.setdefault(partial, {})
         for name, level in _LOGGED.items():
             entries = getattr(report, name)

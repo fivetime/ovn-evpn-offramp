@@ -26,6 +26,7 @@ from ovn_evpn_offramp.backends import base
 from ovn_evpn_offramp.cmd import main
 from ovn_evpn_offramp import model
 from ovn_evpn_offramp import reconciler
+from ovn_evpn_offramp import state
 from ovn_evpn_offramp.tests.unit import fakes
 from ovn_evpn_offramp.tests.unit import nb_fixture
 from ovn_evpn_offramp.tests.unit import test_config
@@ -568,6 +569,22 @@ class TestLoop(AgentTestCase):
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(before, self._writes())
         self.assertEqual((1, 1), (self.nb.started, self.nb.stopped))
+
+    def test_stop_ends_a_run_that_is_under_way(self):
+        a = self._agent()
+        handlers = {}
+        with mock.patch.object(signal, 'signal', handlers.__setitem__):
+            main.install_signal_handlers(a)
+        real = self.k.add_address
+
+        def add_address(address):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return real(address)
+        self.k.add_address = add_address
+        a.run()
+        self.assertEqual(1, len(self._writes()))
+        self.assertEqual(self.k.all_addresses,
+                         state.State.load(self.state_file).addresses)
 
     def test_stop_drops_a_requested_reload(self):
         a = self._agent(mode='observe')

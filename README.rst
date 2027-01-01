@@ -118,7 +118,8 @@ the previous configuration stays in effect and an error is logged. Options that
 the sample marks as such need a restart instead.
 
 Stopping, restarting, upgrading or reloading the agent never changes the
-kernel or FRR by itself. While it is stopped, everything it has added stays.
+kernel or FRR by itself. If it is stopped while it is making changes, it
+finishes the one at hand, and the last report is marked ``incomplete``. While it is stopped, everything it has added stays.
 Only one agent can run with a state file: a second one refuses to start.
 
 Operations
@@ -202,11 +203,17 @@ The state file decides what may be removed:
 * If it is lost or damaged, everything the agent has added so far is permanent:
   the agent takes it for the work of somebody else and never deletes it.
   Remove what is not needed any more by hand.
-* If the agent is killed between adding a route and saving the file, that route
-  does not belong to it either. It is never removed, and shows as a permanent
-  conflict once the route should have another next hop. Find the routes with
+* The file is saved after each object that the agent adds. Should it be killed
+  in the instant between the two, that one address, route or announcement does
+  not belong to it either. It is never removed, and a route shows as a permanent
+  conflict once it should have another next hop. Find the routes with
   ``ip route show proto 201`` and ``ip -6 route show proto 201``, compare them
-  with ``owned`` in the status, and delete those that are missing there.
+  with ``owned`` in the status, and delete those that are missing there. For
+  addresses and announcements, compare ``ip address`` and the running
+  configuration of FRR with ``owned``.
+* If the file cannot be saved, for example because the disk is full, the run
+  ends with an error. The following ones only restore what is in the file, and
+  neither add anything new nor remove anything, until it can be saved again.
 * FRR does not record who has entered a ``network`` statement. If you enter one
   again that the agent owns, for example to add a route-map, it still belongs
   to the agent, which removes it with ``no network`` when the pool is gone.

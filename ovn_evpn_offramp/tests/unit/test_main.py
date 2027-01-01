@@ -28,6 +28,7 @@ from ovn_evpn_offramp import config
 from ovn_evpn_offramp.backends import base
 from ovn_evpn_offramp.backends import frr
 from ovn_evpn_offramp.backends import kernel
+from ovn_evpn_offramp import reconciler
 from ovn_evpn_offramp.tests.unit import fakes
 from ovn_evpn_offramp.tests.unit import nb_fixture
 from ovn_evpn_offramp.tests.unit import test_agent
@@ -389,6 +390,14 @@ class TestStatus(MainTestCase):
         for name in LISTS:
             self.assertRegex(text, r'(?m)^%s: 2\n.*one %s\n.*two %s$'
                              % (name, name, name))
+
+    def test_format_status_shows_an_incomplete_run(self):
+        report = reconciler.Report(time=1000, enforce=True, nb_synced=True)
+        self.assertNotIn('incomplete',
+                         main.format_status(report.to_dict(), 1042))
+        report.incomplete = 'told to stop'
+        self.assertIn('incomplete: told to stop',
+                      main.format_status(report.to_dict(), 1042))
 
     def test_format_status_without_a_report(self):
         for report in ({}, {'partial': {}}, {'partial': {'routes': {}}}):

@@ -1278,7 +1278,173 @@ class TestReconciler(unittest.TestCase):
                 report = self._run()
                 self.assertEqual(1, len(report.errors))
                 self.assertIn('full', report.errors[0])
-                self.assertEqual(8, len(self._owned()))
+                # Only the first one, in the first of these runs.
+                self.assertEqual(1, len(self._owned()))
+                self.assertEqual(1, len(self._writes()))
+                self.assertIn('cannot be saved', report.incomplete)
+        report = self._run()
+        self.assertIsNone(report.incomplete)
+        self.assertEqual([], report.errors)
+        self.assertEqual(8, len(self._owned()))
+
+    # Recording what was added at once
+
+    def _recorded(self):
+        st = state.State.load(self.path)
+        return st.addresses | st.routes | st.announcements
+
+    def _call_before_add(self, number, function):
+        """Call the function instead of the add with this number, from 0."""
+        adds = []
+        for fake, names in ((self.k, ('add_address', 'add_route')),
+                            (self.f, ('add_network',))):
+            for name in names:
+                def add(obj, real=getattr(fake, name)):
+                    adds.append(obj)
+                    if len(adds) == number + 1:
+                        function()
+                    return real(obj)
+                setattr(fake, name, add)
+        return adds
+
+    def test_what_was_added_is_recorded_when_the_agent_is_killed(self):
+        for number in range(8):
+            with self.subTest(number=number):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self.st.save()
+                adds = self._call_before_add(
+                    number, mock.Mock(side_effect=KeyboardInterrupt))
+                self.assertRaises(KeyboardInterrupt, self._run)
+                self.assertEqual(set(adds[:number]), self._recorded())
+                self.assertEqual(
+                    set(adds[:number]), self.k.all_addresses |
+                    self.k.all_routes | self.f.all_networks)
+
+    def test_nothing_is_recorded_before_it_is_there(self):
+        real = self.st.save
+
+        def save():
+            self.assertLessEqual(self._owned(), self.k.all_addresses |
+                                 self.k.all_routes | self.f.all_networks)
+            real()
+        with mock.patch.object(self.st, 'save', side_effect=save) as saves:
+            self._run()
+            self.assertEqual(9, saves.call_count)
+            # Once at the end of a full run, and never again in between.
+            self._run()
+            self.assertEqual(10, saves.call_count)
+            self.k.wipe()
+            self._run()
+            self.assertEqual(11, saves.call_count)
+
+    def test_next_hop_change_is_recorded_at_once(self):
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        self._converge()
+        with mock.patch.object(self.r, '_finish', side_effect=RuntimeError):
+            self.assertRaises(RuntimeError, self._run, desired)
+        self.assertEqual({new, R2}, state.State.load(self.path).routes)
+
+    def test_failing_save_stops_further_adds(self):
+        for number in range(8):
+            with self.subTest(number=number):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                saves = [None] * number + [OSError('full')] * 2
+                with mock.patch.object(self.st, 'save', side_effect=saves):
+                    report = self._run()
+                self.assertEqual(number + 1, len(self._writes()))
+                self.assertEqual(number + 1, len(report.added))
+                self.assertEqual(['cannot save the state file: full'],
+                                 report.errors)
+                self.assertIn('cannot be saved', report.incomplete)
+
+    def test_only_recorded_objects_are_restored_while_saving_fails(self):
+        self._run(without(D, R2))
+        self._run(without(D, R1, R2), at=1)
+        self._clear_writes()
+        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
+            self._run(at=2)
+            self._clear_writes()
+            self.k.all_addresses.discard(A4)
+            self.k.all_routes.discard(R2)
+            new = dataclasses.replace(R1, via=OTHER_VIA)
+            desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+            for t in range(3, 1000, 60):
+                report = self._run(without(desired, N4), at=t)
+                self.assertEqual(1, len(report.errors))
+                self.assertEqual([], report.deleted)
+                self.assertIn('only restoring', report.incomplete)
+        self.assertEqual([('add_address', A4), ('add_route', R2)],
+                         self._writes())
+        report = self._run(desired, at=1000)
+        self.assertEqual(('replace_route', new), self._writes()[-1])
+        self.assertIsNone(report.incomplete)
+
+    # Stopping in the middle
+
+    def _stop_after(self, number, desired=D, **kwargs):
+        """Run, and ask for a stop once this many writes were made."""
+        return self._run(desired, should_stop=lambda: (
+            len(self._writes()) >= number), **kwargs)
+
+    def test_stop_ends_the_run_before_the_next_add(self):
+        for number in range(1, 8):
+            with self.subTest(number=number):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                report = self._stop_after(number)
+                self.assertEqual(number, len(self._writes()))
+                there = (self.k.all_addresses | self.k.all_routes |
+                         self.f.all_networks)
+                self.assertEqual(there, self._owned())
+                self.assertEqual(there, self._recorded())
+                self.assertEqual([], report.errors)
+                self.assertEqual('told to stop', report.incomplete)
+                self.assertEqual('told to stop', state.State.load(
+                    self.path).report['incomplete'])
+
+    def test_stop_ends_the_run_before_the_next_delete(self):
+        for number in range(1, 8):
+            with self.subTest(number=number):
+                self.t = 0
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                self._run_through(NOTHING, 0, 629)
+                report = self._stop_after(number, NOTHING, at=630)
+                self.assertEqual(number, len(self._writes()))
+                self.assertEqual(number, len(report.deleted))
+                self.assertEqual(8 - number, len(self._owned()))
+                self.assertEqual(self._owned(), self._recorded())
+                self.assertEqual('told to stop', report.incomplete)
+
+    def test_stop_between_the_listings(self):
+        self._converge()
+        self._run(NOTHING, at=0)
+        for number in range(3):
+            with self.subTest(number=number):
+                lists = []
+                with mock.patch.object(
+                        self.k, 'list',
+                        side_effect=lambda *args: lists.append(args) or
+                        fakes.FakeKernel.list(self.k, *args)), \
+                        mock.patch.object(
+                            self.f, 'list',
+                            side_effect=lambda *args: lists.append(args) or
+                            fakes.FakeFrr.list(self.f, *args)):
+                    report = self._run(NOTHING, at=100, should_stop=lambda: (
+                        len(lists) >= number))
+                self.assertEqual(number, len(lists))
+                self.assertEqual('told to stop', report.incomplete)
+                self.assertEqual([], self._writes() + report.errors)
+                # It has not seen enough to evaluate the guards.
+                self.assertEqual(0, self.st.guard_checked)
+
+    def test_stop_does_not_interrupt_a_swap(self):
+        new, desired = self._swap()
+        report = self._stop_after(1, desired)
+        self.assertEqual([('del_route', R1), ('add_route', new)],
+                         self._writes())
+        self.assertEqual('told to stop', report.incomplete)
+        self.assertEqual({new, R2}, state.State.load(self.path).routes)
 
     def test_entry_logged_once_while_it_lasts(self):
         logging.disable(logging.NOTSET)
@@ -1646,7 +1812,8 @@ class TestReconciler(unittest.TestCase):
         with mock.patch.object(self.r, '_report_unannounced',
                                side_effect=RuntimeError('unexpected')):
             self.assertRaises(RuntimeError, self._run, kinds=DEVICE_KINDS)
-        self.assertEqual(set(), state.State.load(self.path).routes)
+        # What was added is recorded all the same.
+        self.assertEqual(D.routes, state.State.load(self.path).routes)
         self._clear_writes()
         self._run(NOTHING, kinds=DEVICE_KINDS)
         self.assertEqual([], self._writes())

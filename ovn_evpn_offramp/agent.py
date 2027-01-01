@@ -148,7 +148,10 @@ class Agent:
         self.pending.request_reload()
 
     def stop(self):
-        """Make run() return, leaving everything configured as it is."""
+        """Make run() return, leaving everything configured as it is.
+
+        A reconciliation that is under way ends before its next change.
+        """
         self.pending.request_stop()
 
     # Work
@@ -179,7 +182,8 @@ class Agent:
                 hold_time=options.hold_time,
                 bulk_hold_time=options.bulk_hold_time,
                 automatic_removal=options.automatic_removal, kinds=kinds,
-                guard_gap=options.guard_gap)
+                guard_gap=options.guard_gap,
+                should_stop=lambda: self.pending.stopping)
             target.snapshot_sync_id = sync_id
             return report
 

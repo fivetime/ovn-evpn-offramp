@@ -123,6 +123,8 @@ def _format_run(report):
     nb_synced = {True: 'true', False: 'false'}.get(report.get('nb_synced'))
     lines = ['mode: %s' % (mode or 'unknown'),
              'nb_synced: %s' % (nb_synced or 'unknown')]
+    if report.get('incomplete'):
+        lines.append('incomplete: %s' % report['incomplete'])
     for name in _LISTS:
         lines += _format_list(name, report.get(name) or ())
     return lines
