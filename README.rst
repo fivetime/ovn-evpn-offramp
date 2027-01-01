@@ -105,8 +105,8 @@ other runs.
 
 If another program keeps removing the addresses or routes that the agent adds,
 the agent now adds them again every second or two instead of once a minute, and
-identical log lines are suppressed: find the other program and stop it from
-doing so.
+identical log lines of consecutive runs are suppressed: find the other program
+and stop it from doing so.
 
 Some deletes are delayed or not done at all:
 
