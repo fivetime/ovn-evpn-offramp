@@ -61,7 +61,7 @@ class Options:
     @property
     def devices(self):
         """The names of the devices the agent may touch."""
-        return (set(self.settings.mappings.values()) |
+        return (set(self.settings.external_network_devices.values()) |
                 {address.device for address
                  in self.settings.static_gateway_addresses})
 

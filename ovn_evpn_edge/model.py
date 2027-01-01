@@ -41,7 +41,7 @@ class Settings:
     The ``*_prefixes`` tuples hold ``ipaddress`` network objects.
     """
 
-    mappings: dict[str, str]
+    external_network_devices: dict[str, str]
     public_ipv6_prefixes: tuple
     allowed_pool_prefixes: tuple
     protected_prefixes: tuple
@@ -250,7 +250,8 @@ def compute_desired(snap, settings):
         external = []
         internal = []
         for port in router.ports:
-            device = settings.mappings.get(snap.port_switches.get(port.name))
+            device = settings.external_network_devices.get(
+                snap.port_switches.get(port.name))
             if device is None:
                 internal.append(port)
             else:

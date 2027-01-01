@@ -66,7 +66,7 @@ def real_shape():
 
 def settings():
     return model.Settings(
-        mappings={EXTERNAL_SWITCH: DEVICE},
+        external_network_devices={EXTERNAL_SWITCH: DEVICE},
         public_ipv6_prefixes=(
             ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
         allowed_pool_prefixes=(),

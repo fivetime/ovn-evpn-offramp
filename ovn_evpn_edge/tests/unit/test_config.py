@@ -59,7 +59,8 @@ static_gateway_addresses = 203.0.113.1/24:br-ext
 protected_prefixes = 10.0.0.0/8, fc00::/7
 """)
         s = config.load_settings(conf)
-        self.assertEqual({'neutron-ext': 'br-ext'}, s.mappings)
+        self.assertEqual({'neutron-ext': 'br-ext'},
+                         s.external_network_devices)
         self.assertEqual(
             (ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
             s.public_ipv6_prefixes)

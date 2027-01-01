@@ -128,19 +128,19 @@ def _bad_entry(option, entry, reason):
                       % (entry, option, reason))
 
 
-def _parse_mappings(values):
-    mappings = {}
+def _parse_external_network_devices(values):
+    devices = {}
     for entry in _entries(values):
         network, _, device = entry.rpartition(':')
         network, device = network.strip(), device.strip()
         if not network or not device:
             raise _bad_entry('external_network_devices', entry,
                              'expected <network>:<device>')
-        if mappings.setdefault(network, device) != device:
+        if devices.setdefault(network, device) != device:
             raise _bad_entry('external_network_devices', entry,
                              'the network is already mapped to %s'
-                             % mappings[network])
-    return mappings
+                             % devices[network])
+    return devices
 
 
 def _parse_prefixes(option, values):
@@ -201,7 +201,8 @@ def load_settings(conf):
     """
     edge = conf.edge
     settings = model.Settings(
-        mappings=_parse_mappings(edge.external_network_devices),
+        external_network_devices=_parse_external_network_devices(
+            edge.external_network_devices),
         public_ipv6_prefixes=_parse_public_ipv6_prefixes(
             edge.public_ipv6_prefixes),
         allowed_pool_prefixes=_parse_prefixes('allowed_pool_prefixes',
@@ -210,7 +211,8 @@ def load_settings(conf):
                                            edge.protected_prefixes),
         static_gateway_addresses=_parse_static_gateway_addresses(
             edge.static_gateway_addresses))
-    if not settings.mappings and not settings.static_gateway_addresses:
+    if not (settings.external_network_devices or
+            settings.static_gateway_addresses):
         raise ValueError('[edge] external_network_devices and '
                          'static_gateway_addresses are both empty, there is '
                          'nothing to manage')

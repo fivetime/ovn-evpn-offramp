@@ -361,7 +361,7 @@ class TestSamples(test_agent.AgentTestCase):
         main.check_config(conf)
         settings = config.load_settings(conf)
         self.assertEqual('observe', conf.mode)
-        self.assertTrue(settings.mappings and
+        self.assertTrue(settings.external_network_devices and
                         settings.static_gateway_addresses and
                         settings.public_ipv6_prefixes and
                         settings.allowed_pool_prefixes and
