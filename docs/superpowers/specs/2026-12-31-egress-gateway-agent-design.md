@@ -2,6 +2,10 @@
 
 日期:2026-12-31
 状态:已批准(用户 2026-12-31)
+后续:后端接口、由配置选后端、事件模型见
+`2027-01-01-backends-and-events-design.md`;两份文档说法不一致的地方以那一份为准
+(选项 `frr_reconcile_interval` 已改名 `announcement_reconcile_interval`,`bgp_as` 移到
+`[frr]` 段,本文已同步)。
 
 ## 1. 意图
 
@@ -108,8 +112,10 @@ NB 驱动的逻辑是"宣告落在本机的端口",和网关要做的事不是�
 [DEFAULT]
 mode = observe                 # observe 只算不写;enforce 才真正修改
 reconcile_interval = 60        # 全量核对周期(秒)
-frr_reconcile_interval = 15
+announcement_reconcile_interval = 15   # 宣告单独核对的周期(秒)
 removal_hold_time = 30         # 应删除的对象持续缺席这么久才删
+
+[frr]
 bgp_as = 4200000001
 
 [ovn]
@@ -189,7 +195,7 @@ IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
   `reconcile_interval` 无条件重算一次。不做逐事件的增量处理(状态很小,整体
   重算更不容易出错)。由变化触发的重算,如果快照和上次成功的全量核对完全
   相同、NB 连接也没有断过,就跳过;定期的重算从不跳过。
-- FRR 每 `frr_reconcile_interval` 单独核对一次,只看 `network` 语句,用的是上次
+- FRR 每 `announcement_reconcile_interval` 单独核对一次,只看 `network` 语句,用的是上次
   全量核对时的 NB 快照,所以新地址池的宣告不会早于它的地址。上次全量核对没有
   正常完成,或之后 NB 连接断过,这份快照就不算已同步,不做删除。
 - 比较对象:内核里设备上的地址、主表里出口为该设备的路由、FRR 运行配置里的
