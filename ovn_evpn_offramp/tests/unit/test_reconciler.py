@@ -769,38 +769,26 @@ class TestReconciler(unittest.TestCase):
         held = {line.split(': ')[0]: line for line in report.held}
         self.assertNotIn('deleted', held[repr(A4)])
         self.assertIn('by hand', held[repr(A4)])
-        # The address makes it wait, whoever is to remove the address.
-        self.assertIn('unwanted for 630 s', held[repr(R1)])
+        self.assertIn('deleted after 30 s', held[repr(R1)])
 
-    def _held(self, *objects, **kwargs):
-        """Return what is said of each object that becomes unwanted."""
-        self._use(fakes.FakeKernel(), fakes.FakeFrr())
+    def test_held_line_gives_both_times_and_does_not_predict(self):
         self._converge()
-        report = self._run(without(D, *objects), **kwargs)
-        self.assertEqual(len(objects), len(report.held))
-        return {line.split(': ', 1)[1] for line in report.held}
+        line = ('%r: not wanted any more, deleted after 30 s, or after 630 s '
+                'if it is part of a bulk removal then')
+        self._run(without(D, R1), at=100)
+        # Both are unwanted, but the route is due alone.
+        report = self._run(without(D, R1, A4), at=120)
+        self.assertEqual(sorted([line % R1, line % A4]), report.held)
+        report = self._run(without(D, R1, A4), at=130)
+        self.assertEqual([repr(R1)], report.deleted)
+        self.assertEqual([line % A4], report.held)
+        report = self._run(without(D, R1, A4), at=150)
+        self._assert_mentions(repr(A4), report.refused)
 
-    def test_held_line_tells_how_long_a_bulk_removal_waits(self):
-        alone = {'not wanted any more, deleted after 30 s'}
-        bulk = {'not wanted any more, part of a bulk removal, deleted once '
-                'all of it has been unwanted for 630 s'}
-        self.assertEqual(alone, self._held(R1))
-        self.assertEqual(alone, self._held(R1, N4, N6))
-        for objects in ((A4,), (A4, R1), (R1, R2), D.announcements,
-                        (*D.announcements, R1)):
-            with self.subTest(objects=objects):
-                self.assertEqual(bulk, self._held(*objects))
-        self.assertEqual({next(iter(bulk)).replace('630', '95')},
-                         self._held(A4, hold_time=5, bulk_hold_time=90))
-        self.assertEqual(alone, self._held(A4, bulk_hold_time=0))
-
-    def test_held_line_after_a_manual_object_has_stopped_to_count(self):
+    def test_held_line_without_a_bulk_hold_time(self):
         self._converge()
-        listed = {'routes', 'announcements'}
-        self._run_through(without(D, A4), 0, 659, automatic_removal=listed)
-        report = self._run(without(D, A4, R1), at=660,
-                           automatic_removal=listed)
-        self.assertEqual(['%r: not wanted any more, deleted after 30 s' % R1],
+        report = self._run(without(D, R1), bulk_hold_time=0, hold_time=5)
+        self.assertEqual(['%r: not wanted any more, deleted after 5 s' % R1],
                          report.held)
 
     def test_manual_entry_is_logged_once_per_kind_of_run(self):
