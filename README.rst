@@ -326,10 +326,11 @@ Some changes, deletes above all, are delayed or not done at all:
     aggregate is for you to check.
   * If the statement is missing, the agent announces the pools inside the
     aggregate itself from the next check of FRR on, and ``problems`` in the
-    status and the log names the aggregate. There are two exceptions, in which
-    these pools may be unannounced, and ``problems`` says that too: if the
-    agent was restarted and has no data of the OVN NB database yet, until it
-    has; and while the state file cannot be saved.
+    status and the log names the aggregate. There are three exceptions, in
+    which a pool may be unannounced: if the agent was restarted and has no data
+    of the OVN NB database yet, until it has; while the state file cannot be
+    saved; and while the gateway address of the pool is missing. ``problems``
+    says so in the first two cases. In the third, the pool is under ``held``.
   * A pool that equals the aggregate is not announced at all while the
     statement is missing, as the agent never adds a statement for a listed
     aggregate.
@@ -339,7 +340,14 @@ Some changes, deletes above all, are delayed or not done at all:
   * The waiting time of a pool starts over whenever a check finds the aggregate
     missing or cannot ask FRR. That also holds in ``observe`` mode and while
     the OVN NB database cannot be reached. If FRR cannot be asked, nothing is
-    announced or withdrawn.
+    announced or withdrawn. If the agent is restarted and has no data of the
+    OVN NB database yet, the waiting time of the announcements of pools that
+    are really gone starts over as well, as long as any aggregate is listed.
+    That only delays their removal.
+  * If you list a prefix that the agent already announces, and its statement is
+    not in ``frr.conf``, the next restart or reload of FRR leaves that pool
+    unannounced until somebody adds the statement or takes the prefix off the
+    list.
   * If the agent already announces a pool that equals the aggregate, that
     statement belongs to the agent, even if you enter it again. It covers no
     other pool, ``problems`` says so, and the agent removes it when the pool is

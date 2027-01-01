@@ -347,10 +347,11 @@ class Reconciler:
             if objects is not None:
                 report.actual[kind] = _texts(objects)
         wanted = self._wanted(desired)
-        covered, not_added = self._left_to_operator(
+        covered = self._covered_by_operator(
             desired, wanted['announcements'], aggregates, actual, enforce,
             report)
-        wanted['announcements'] -= covered | not_added
+        wanted['announcements'] -= covered
+        never_added = {aggregate.compressed for aggregate in aggregates}
         # Also after a reload that has emptied the list.
         self._had_aggregates |= bool(aggregates)
         if self._had_aggregates and 'announcements' in kinds:
@@ -370,8 +371,8 @@ class Reconciler:
                     self.state.missing_since.pop(repr(obj), None)
         failed_swaps = {}
         gateways = self._pool_gateways(desired)
-        failed = self._add_missing(wanted, actual, enforce, gateways,
-                                   failed_swaps, report)
+        failed = self._add_missing(wanted, never_added, actual, enforce,
+                                   gateways, failed_swaps, report)
         if (deletable and desired is not None and nb_synced and
                 self._can_record and not self._has_to_end()):
             unwanted = [(kind, obj) for kind in reversed(base.KINDS)
@@ -388,8 +389,9 @@ class Reconciler:
                                          bulk_hold_time, report) and (
                         not self._has_to_end()):
                     # What was in the way of an addition may be gone.
-                    failed = self._add_missing(wanted, actual, enforce,
-                                               gateways, failed_swaps, report)
+                    failed = self._add_missing(
+                        wanted, never_added, actual, enforce, gateways,
+                        failed_swaps, report)
             else:
                 report.would_delete.extend(
                     _text(obj) for kind, obj in unwanted
@@ -486,33 +488,33 @@ class Reconciler:
         route, does not replace that of a pool: the configuration does not
         tell whether it is really announced, and others may prefer a longer
         prefix. Only the operator can say that it does, see
-        _left_to_operator().
+        _covered_by_operator().
         """
         source = self.state if desired is None else desired
         return {kind: set(getattr(source, kind)) for kind in base.KINDS}
 
-    def _left_to_operator(self, desired, prefixes, aggregates, actual,
-                          enforce, report):
-        """Find the pools that the agent is not to announce itself.
+    def _covered_by_operator(self, desired, prefixes, aggregates, actual,
+                             enforce, report):
+        """Return the pools that the operator announces as a part of others.
 
         An aggregate only covers pools while there is an announcement for
         exactly it that is not ours: one of ours is that of a pool, and goes
         with it. The agent never adds one for a listed aggregate, not even if
         it is a pool as well: the operator's may only be missing for a moment,
         and could not be told from ours when it is back. For the same reason,
-        one that we own is given up once it is gone.
+        one that we own is given up once it is gone. Not if it is unwanted,
+        or not known to be wanted: then it has to count for the bulk guard,
+        and is forgotten like any other that is gone.
 
         If the announcements are not listed, nothing is known about any
         aggregate. Then no pool is found, which neither adds nor deletes
         anything; see _restart_coverage() for the hold times.
 
         :param prefixes: those of the pools, as far as they are known.
-        :returns: the set of prefixes that are covered, and the set of those
-                  that are only not to be added.
         """
         announcements = actual.objects('announcements')
         if announcements is None or not aggregates:
-            return set(), set()
+            return set()
         foreign = set(map(ipaddress.ip_network,
                           announcements - self.state.announcements))
         # The one that fits best first.
@@ -526,7 +528,6 @@ class Reconciler:
                     report.covered.append('%s: covered by %s'
                                           % (prefix, aggregate))
                     break
-        not_added = set()
         for aggregate in aggregates:
             if aggregate in foreign:
                 continue
@@ -539,13 +540,12 @@ class Reconciler:
                 continue
             text %= ('it has no "network" statement in the running '
                      'configuration')
-            if enforce and prefix in self.state.announcements:
-                LOG.info('%s: gone, and left to the operator from now on, as '
-                         'it is in aggregate_announcements', prefix)
-                self.state.announcements.discard(prefix)
-            not_added.add(prefix)
             if desired is not None and prefix in desired.announcements and (
                     prefix not in covered):
+                if enforce and prefix in self.state.announcements:
+                    LOG.info('%s: gone, and left to the operator from now on, '
+                             'as it is in aggregate_announcements', prefix)
+                    self.state.announcements.discard(prefix)
                 text += ('; the pool with the same prefix is not announced, '
                          'as the agent never adds this statement')
             if desired is None:
@@ -555,7 +555,7 @@ class Reconciler:
                 text += ('; the pools inside it may be unannounced until the '
                          'state file can be saved')
             report.problems.append(text)
-        return covered, not_added
+        return covered
 
     def _restart_coverage(self, desired, covered):
         """Start the hold times over that only run because of an aggregate.
@@ -635,10 +635,12 @@ class Reconciler:
                 return False
         return True
 
-    def _add_missing(self, wanted, actual, enforce, gateways, failed_swaps,
-                     report):
+    def _add_missing(self, wanted, never_added, actual, enforce, gateways,
+                     failed_swaps, report):
         """Add what is wanted and not there.
 
+        :param never_added: announcements that are not added even if they are
+                            wanted. That does not make them unwanted.
         :param gateways: see _pool_gateways().
         :param failed_swaps: see _add_route(); the same dict for all attempts
                              of a run.
@@ -656,6 +658,8 @@ class Reconciler:
                 if not actual.listed(kind, obj):
                     continue
                 if not self._can_record and obj not in self._owned(kind):
+                    continue
+                if kind == 'announcements' and obj in never_added:
                     continue
                 if kind == 'routes':
                     self._add_route(obj, actual, enforce, failed_swaps,

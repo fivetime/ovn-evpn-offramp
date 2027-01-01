@@ -356,6 +356,56 @@ class TestReconciler(unittest.TestCase):
         self._run_through(NOTHING, 90, 1500, aggregates=(N6,))
         self.assertEqual({'::/0', N6}, self.f.all_networks)
 
+    def test_aggregate_that_vanishes_during_a_run_is_not_added(self):
+        self._converge()
+        desired = without(D, N4, A4)
+        args = {'aggregates': (N6,)}
+        self._run_through(desired, 0, 629, **args)
+        self.assertEqual([], self._writes())
+        delete = self.f.del_network
+
+        def vanish_as_well(prefix):
+            delete(prefix)
+            self.f.all_networks.discard(N6)
+
+        with mock.patch.object(self.f, 'del_network', vanish_as_well):
+            report = self._run(desired, at=630, **args)
+        self.assertEqual([N4, repr(A4)], report.deleted)
+        self.assertEqual([('del_address', A4), ('del_network', N4)],
+                         self._writes())
+        # It is no reason to delete it either; the next run gives it up.
+        self.assertIn(N6, self.st.announcements)
+        self._run(desired, at=645, **args)
+        self.assertNotIn(N6, self.st.announcements)
+        self.assertEqual(2, len(self._writes()))
+
+    def test_aggregate_that_is_gone_counts_for_the_bulk_guard(self):
+        prefixes = ['192.0.2.%d/32' % i for i in range(7)]
+        every = dataclasses.replace(NOTHING,
+                                    announcements=frozenset(prefixes))
+        self._run(every, at=0)
+        self.assertEqual(set(prefixes), self._owned())
+        self._clear_writes()
+        self.f.all_networks.discard(prefixes[0])
+        desired = without(every, *prefixes[:4])
+        args = {'aggregates': prefixes[:1]}
+        self._run_through(desired, 60, 689, **args)
+        self.assertEqual([], self._writes())
+        report = self._run(desired, at=690, **args)
+        self.assertEqual(prefixes[1:4], report.deleted)
+        self.assertEqual(set(prefixes[4:]), self._owned())
+
+    def test_aggregate_is_not_given_up_without_nb_data(self):
+        self._own_an_aggregate()
+        self.f.all_networks.discard(N6)
+        args = {'nb_synced': False, 'aggregates': (N6,)}
+        self._run(None, at=15, **args)
+        self.assertIn(N6, self.st.announcements)
+        self.assertEqual([], self._writes())
+        self._run(at=30, **args)
+        self.assertNotIn(N6, self.st.announcements)
+        self.assertEqual([], self._writes())
+
     def test_observe_gives_up_no_aggregate(self):
         desired = self._own_an_aggregate()
         self.f.all_networks.discard(N6)
