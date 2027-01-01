@@ -86,6 +86,11 @@ class Backend:
     kinds: frozenset[str]        # 它能负责的种类,KINDS 的子集
     capabilities: Capabilities
 
+    def batch(self) -> ContextManager:
+        """核对器把每一轮核对包在里面。后端在其中可以只读一次目标、供多次改动使用,
+        但必须把自己这期间的改动算进去。默认什么都不做。内核后端用它避免每加一条
+        路由就把整张主表读一遍。"""
+
     def list(self, kind, scope) -> set:
         """列出现状。scope 是 device 名;不按设备划分的种类传 None。"""
 

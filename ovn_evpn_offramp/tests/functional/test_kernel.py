@@ -17,8 +17,11 @@ network namespace::
     unshare -n python -m unittest ovn_evpn_offramp.tests.functional.test_kernel
 """
 
+import dataclasses
 import errno
+import os
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -28,6 +31,9 @@ from pyroute2.netlink.exceptions import NetlinkError
 
 from ovn_evpn_offramp.backends import kernel
 from ovn_evpn_offramp import model
+from ovn_evpn_offramp import reconciler
+from ovn_evpn_offramp import state
+from ovn_evpn_offramp.tests.unit import fakes
 
 DEVICE = 'edge0'
 V4 = model.Address(DEVICE, '100.64.0.1/15')
@@ -176,6 +182,94 @@ class KernelTestCase(unittest.TestCase):
         with mock.patch.object(kernel, '_refuse_other_routes', look):
             self.assertIs(False, self.kernel.add_route(ROUTE))
         self.assertEqual([False, True], looks)
+
+    def _many(self, count):
+        """Return the desired state with this many routes."""
+        return model.Desired(
+            frozenset({V6}),
+            frozenset(model.Route('2001:db8:1:%x::/64' % i, VIA, DEVICE)
+                      for i in range(1, count + 1)), frozenset(), ())
+
+    def test_a_run_reads_the_table_a_few_times_for_any_number_of_routes(self):
+        dumps = []
+        real = kernel._main_routes
+
+        def count_dumps(ipr, family):
+            dumps.append(family)
+            return real(ipr, family)
+        tmp = tempfile.TemporaryDirectory(dir='/var/tmp')
+        self.addCleanup(tmp.cleanup)
+        r = reconciler.Reconciler(
+            fakes.mapping(self.kernel, fakes.FakeFrr()),
+            state.State(os.path.join(tmp.name, 'state.json')))
+        args = {'devices': {DEVICE}, 'nb_synced': True, 'enforce': True,
+                'hold_time': 30}
+        changed = {model.Route(route.dst, OTHER_VIA, DEVICE)
+                   for route in self._many(20).routes}
+        self.kernel.add_address(V6)
+        with mock.patch.object(kernel, '_main_routes', count_dumps):
+            for desired in (self._many(20), self._many(40),
+                            dataclasses.replace(
+                                self._many(20), routes=frozenset(changed))):
+                dumps.clear()
+                report = r.run(desired, **args)
+                self.assertEqual(20, len(report.added))
+                self.assertEqual([], report.errors + report.conflicts)
+                # Both families for the list, and one for the changes.
+                self.assertEqual(3, len(dumps))
+        self.assertLessEqual(changed, self.kernel.routes(DEVICE))
+
+    def test_batch_notices_its_own_changes(self):
+        other = model.Route(DST, OTHER_VIA, DEVICE)
+        with self.kernel.batch():
+            self.kernel.add_address(V6)
+            self.assertIs(True, self.kernel.add_route(ROUTE))
+            self.assertIs(False, self.kernel.add_route(ROUTE))
+            self.assertRaises(kernel.RouteExists, self.kernel.add_route,
+                              other)
+            self.assertIs(True, self.kernel.replace_route(other))
+            self.assertIs(True, self.kernel.replace_route(ROUTE))
+            self.kernel.del_route(ROUTE)
+            self.assertIs(True, self.kernel.add_route(other))
+            self.kernel.add_address(V4)
+            v4_route = model.Route('203.0.113.0/24', '100.64.0.2', DEVICE)
+            for dst in ('203.0.113.0/24', '192.0.2.0/24'):
+                self.assertIs(True, self.kernel.add_route(
+                    dataclasses.replace(v4_route, dst=dst)))
+            # This takes the routes along.
+            self.kernel.del_address(V4)
+            self.kernel.add_address(V4)
+            self.assertIs(True, self.kernel.add_route(v4_route))
+        self.assertEqual({other, v4_route}, self.kernel.routes(DEVICE))
+
+    def test_batch_refuses_foreign_routes(self):
+        v6, v4 = self._v4_and_v6_routes()
+        self._ip('route', 'add', DST, 'via', OTHER_VIA, 'dev', DEVICE,
+                 'metric', '100')
+        self._ip('route', 'add', 'blackhole', v4.dst)
+        self.addCleanup(self._ip, 'route', 'del', 'blackhole', v4.dst)
+        with self.kernel.batch():
+            for _ in range(2):
+                for route in (v6, v4):
+                    self._assert_add_refused(route)
+                    self.assertRaises(kernel.RouteExists,
+                                      self.kernel.replace_route, route)
+        # A later batch looks again.
+        self._ip('route', 'del', DST, 'metric', '100')
+        with self.kernel.batch():
+            self.assertIs(True, self.kernel.add_route(v6))
+
+    def test_batch_does_not_add_to_a_route_that_appears(self):
+        self.kernel.add_address(V6)
+        with self.kernel.batch():
+            self.kernel.add_route(model.Route('2001:db8:1::/64', VIA, DEVICE))
+            # The table has been read by now.
+            self._ip('route', 'add', DST, 'via', OTHER_VIA, 'dev', DEVICE,
+                     'metric', '1024', 'proto', 'static')
+            before = self._show(DST)
+            self.assertRaises(kernel.RouteExists, self.kernel.add_route,
+                              ROUTE)
+            self.assertEqual(before, self._show(DST))
 
     def _show(self, dst):
         return self._ip('-d', '-6' if ':' in dst else '-4', 'route', 'show',

@@ -11,6 +11,7 @@
 # limitations under the License.
 """Read, write and watch the addresses and routes of devices over netlink."""
 
+import collections
 import contextlib
 import errno
 import ipaddress
@@ -18,6 +19,7 @@ import logging
 import socket
 import threading
 import time
+import typing
 
 import pyroute2
 from pyroute2.netlink.exceptions import NetlinkDecodeError
@@ -178,31 +180,62 @@ def _main_routes(ipr, family):
             message['dst_len']), strict=False), message
 
 
+class _Installed(typing.NamedTuple):
+    """What matters of a route that is there, without its destination.
+
+    The messages of a large table would take a lot of memory.
+    """
+
+    type: int
+    proto: int
+    metric: int
+    multipath: bool
+    # (device index, gateway) pairs
+    next_hops: tuple
+
+    @classmethod
+    def parse(cls, message):
+        return cls(message['type'], message['proto'],
+                   message.get_attr('RTA_PRIORITY') or 0,
+                   bool(message.get_attr('RTA_MULTIPATH')),
+                   tuple(_next_hops(message)))
+
+
 def _routes_to(ipr, args):
     """Return the main-table routes to exactly the destination in args."""
     wanted = ipaddress.ip_network(args['dst'])
-    return [message
+    return [_Installed.parse(message)
             for dst, message in _main_routes(ipr, args['family'])
             if dst == wanted]
 
 
-def _is_single_path(message, index):
-    """Whether the message is a route through one next hop on the device."""
-    return (message['type'] == _UNICAST and
-            not message.get_attr('RTA_MULTIPATH') and
-            message.get_attr('RTA_OIF') == index and
-            message.get_attr('RTA_GATEWAY') is not None)
+class _Table:
+    """The main table of a family, as it was when this was created."""
+
+    def __init__(self, ipr, family):
+        self._routes = collections.defaultdict(list)
+        for dst, message in _main_routes(ipr, family):
+            self._routes[dst].append(_Installed.parse(message))
+        # Destinations that may have changed since.
+        self.outdated = set()
+
+    def routes_to(self, dst):
+        return self._routes.get(dst, [])
 
 
-def _is_route(message, index, via):
-    """Whether the message is the single-path route through via."""
-    return (_is_single_path(message, index) and
-            ipaddress.ip_address(message.get_attr('RTA_GATEWAY')) ==
+def _is_single_path(route, index):
+    """Whether this is a route through one next hop on the device."""
+    if route.type != _UNICAST or route.multipath:
+        return False
+    (oif, gateway), = route.next_hops
+    return oif == index and gateway is not None
+
+
+def _is_route(route, index, via):
+    """Whether this is the single-path route through via."""
+    return (_is_single_path(route, index) and
+            ipaddress.ip_address(route.next_hops[0][1]) ==
             ipaddress.ip_address(via))
-
-
-def _metric(message):
-    return message.get_attr('RTA_PRIORITY') or 0
 
 
 def _device_name(ipr, index):
@@ -213,34 +246,35 @@ def _device_name(ipr, index):
         return '#%d' % index
 
 
-def _describe(ipr, message):
-    """Describe a route message for an error message."""
-    words = [_ROUTE_TYPES.get(message['type'], 'type %d' % message['type'])]
-    for oif, gateway in _next_hops(message):
+def _describe(ipr, route):
+    """Describe an installed route for an error message."""
+    words = [_ROUTE_TYPES.get(route.type, 'type %d' % route.type)]
+    for oif, gateway in route.next_hops:
         if gateway is not None:
             words.append('via %s' % gateway)
         if oif is not None:
             words.append('dev %s' % _device_name(ipr, oif))
-    words.append('proto %d metric %d' % (message['proto'], _metric(message)))
+    words.append('proto %d metric %d' % (route.proto, route.metric))
     return ' '.join(words)
 
 
 def _route_exists(ipr, device, action, existing):
     return RouteExists('%s: cannot %s, there is: %s' % (
-        device, action, ', '.join(_describe(ipr, m) for m in existing)))
+        device, action, ', '.join(_describe(ipr, r) for r in existing)))
 
 
-def _refuse_other_routes(ipr, args, index, device, action):
+def _refuse_other_routes(routes_to, ipr, args, index, device, action):
     """Look at the main-table routes to the destination of a route to add.
 
     Every one counts, whatever its device, type, metric or protocol: a route
     beside somebody else's takes its traffic if its metric is lower.
 
+    :param routes_to: called with ipr and args, returns these routes.
     :returns: True if the route to add is there, and nothing else; False if
               the destination has no route.
     :raises RouteExists: there is any other route.
     """
-    existing = _routes_to(ipr, args)
+    existing = routes_to(ipr, args)
     if not existing:
         return False
     if len(existing) == 1 and _is_route(existing[0], index, args['gateway']):
@@ -442,6 +476,41 @@ class Kernel(base.Backend):
 
     def __init__(self):
         self._watcher = None
+        # The tables read so far by family, None outside of a batch.
+        self._tables = None
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Read the main table once for all routes that are added in it."""
+        self._tables = {}
+        try:
+            yield
+        finally:
+            self._tables = None
+
+    def _known_routes_to(self, ipr, args):
+        """Like _routes_to(), but within a batch as of its first call.
+
+        What this object may have changed since is looked up again.
+        """
+        if self._tables is None:
+            return _routes_to(ipr, args)
+        family, dst = args['family'], ipaddress.ip_network(args['dst'])
+        table = self._tables.get(family)
+        if table is None or dst in table.outdated:
+            table = self._tables[family] = _Table(ipr, family)
+        return table.routes_to(dst)
+
+    def _outdate_route(self, args):
+        """To be called before a route to this destination is changed."""
+        if self._tables and args['family'] in self._tables:
+            self._tables[args['family']].outdated.add(
+                ipaddress.ip_network(args['dst']))
+
+    def _outdate_all(self):
+        """To be called before an address is changed: routes depend on it."""
+        if self._tables:
+            self._tables.clear()
 
     def list(self, kind, scope):
         return _method(self, kind, 'addresses', 'routes')(scope)
@@ -510,6 +579,7 @@ class Kernel(base.Backend):
         action = 'add address %s' % address.cidr
         with _netlink(address.device, action) as (ipr, index):
             args = _address_args(address)
+            self._outdate_all()
             try:
                 ipr.addr('add', index=index, **args)
             except NetlinkError as e:
@@ -544,6 +614,7 @@ class Kernel(base.Backend):
                         '%s: cannot %s, promote_secondaries is off and this '
                         'would also delete %s'
                         % (address.device, action, ', '.join(lost)))
+            self._outdate_all()
             with _ignore(errno.EADDRNOTAVAIL):
                 ipr.addr('del', index=index, **_address_args(address))
 
@@ -558,9 +629,11 @@ class Kernel(base.Backend):
         action = 'add route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
             args = _route_args(route, index)
-            look = (ipr, args, index, route.device, action)
+            look = (self._known_routes_to, ipr, args, index, route.device,
+                    action)
             if _refuse_other_routes(*look):
                 return False
+            self._outdate_route(args)
             try:
                 ipr.route('add', proto=ROUTE_PROTO, **args)
             except NetlinkError as e:
@@ -586,7 +659,8 @@ class Kernel(base.Backend):
         action = 'replace route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
             args = _route_args(route, index)
-            existing = _routes_to(ipr, args)
+            existing = self._known_routes_to(ipr, args)
+            self._outdate_route(args)
             if not existing:
                 # Exclusive, should somebody add one since we looked.
                 ipr.route('add', proto=ROUTE_PROTO, **args)
@@ -594,11 +668,11 @@ class Kernel(base.Backend):
                   _is_route(existing[0], index, route.via)):
                 return False
             elif (len(existing) == 1 and
-                  existing[0]['proto'] == ROUTE_PROTO and
+                  existing[0].proto == ROUTE_PROTO and
                   _is_single_path(existing[0], index)):
                 # Another metric would add a route instead of replacing it.
                 ipr.route('replace', proto=ROUTE_PROTO,
-                          priority=_metric(existing[0]), **args)
+                          priority=existing[0].metric, **args)
             else:
                 raise _route_exists(ipr, route.device, action, existing)
             return True
@@ -612,10 +686,11 @@ class Kernel(base.Backend):
         action = 'delete route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
             args = _route_args(route, index)
+            self._outdate_route(args)
             # The kernel matches a delete request loosely, so look first.
-            for message in _routes_to(ipr, args):
-                if (message['proto'] == ROUTE_PROTO and
-                        _is_route(message, index, route.via)):
+            for installed in _routes_to(ipr, args):
+                if (installed.proto == ROUTE_PROTO and
+                        _is_route(installed, index, route.via)):
                     with _ignore(errno.ESRCH):
                         ipr.route('del', proto=ROUTE_PROTO,
-                                  priority=_metric(message), **args)
+                                  priority=installed.metric, **args)

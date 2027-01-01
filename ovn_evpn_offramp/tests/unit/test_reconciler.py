@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import dataclasses
 import itertools
@@ -369,6 +370,25 @@ class TestReconciler(unittest.TestCase):
         self.assertRaisesRegex(
             ValueError, 'the frr backend lists announcements per device',
             reconciler.Reconciler, fakes.mapping(self.k, self.f), self.st)
+
+    def test_a_run_is_one_batch_of_each_backend(self):
+        events = []
+        for backend in (self.k, self.f):
+            @contextlib.contextmanager
+            def batch(name=backend.name):
+                events.append('enter ' + name)
+                try:
+                    yield
+                finally:
+                    events.append('leave ' + name)
+            backend.batch = batch
+        expected = ['enter kernel', 'enter frr', 'leave frr', 'leave kernel']
+        self._run()
+        self.assertEqual(expected, events)
+        events.clear()
+        with mock.patch.object(self.k, 'routes', side_effect=RuntimeError):
+            self.assertRaises(RuntimeError, self._run)
+        self.assertEqual(expected, events)
 
     def test_no_or_unknown_kinds_are_refused(self):
         for kinds in (frozenset(), {'routes', 'bridges'}):

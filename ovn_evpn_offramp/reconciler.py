@@ -55,6 +55,7 @@ out.
 """
 
 import collections
+import contextlib
 import dataclasses
 import ipaddress
 import logging
@@ -289,6 +290,18 @@ class Reconciler:
         if reason:
             raise ValueError('automatic removal: %s' % reason)
         partial = None if full else '+'.join(sorted(kinds))
+        with contextlib.ExitStack() as batches:
+            for backend in dict.fromkeys(self.backends.values()):
+                batches.enter_context(backend.batch())
+            return self._run(
+                desired, devices, nb_synced, enforce, hold_time,
+                bulk_hold_time, automatic_removal, kinds, partial, guard_gap,
+                should_stop)
+
+    def _run(self, desired, devices, nb_synced, enforce, hold_time,
+             bulk_hold_time, automatic_removal, kinds, partial, guard_gap,
+             should_stop):
+        """Do what run() says; partial is None for a full run."""
         self._wrote = False
         self._can_record = True
         self._end_reason = None

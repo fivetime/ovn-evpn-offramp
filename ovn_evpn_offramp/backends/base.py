@@ -26,6 +26,7 @@ Every backend has to keep these rules:
   hold secrets.
 """
 
+import contextlib
 import dataclasses
 
 # Additions go in this order, deletions in the reverse order.
@@ -108,6 +109,15 @@ class Backend:
     def from_conf(cls, conf):
         """Return an instance set up from the configuration."""
         return cls()
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Return a context manager for the calls of one reconciliation.
+
+        Within it, a backend may look once at the target and use that for
+        several changes, as long as it allows for those it makes itself.
+        """
+        yield
 
     def list(self, kind, scope):
         """Return the set of objects that exist, never a partial one.
