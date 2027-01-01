@@ -164,33 +164,51 @@ def init(argv, conf=None):
     conf(args=argv, project='ovn-evpn-offramp')
 
 
-def read_again(conf):
-    """Read the configuration files of conf anew, without changing conf.
-
-    :returns: a ConfigOpts with all options that have been checked to have
-              valid values.
-    :raises Exception: if anything in the files is wrong.
-    """
-    fresh = cfg.ConfigOpts()
-    register_opts(fresh)
-    logging.register_options(fresh)
-    args = []
-    for option in ('config_file', 'config_dir'):
-        for path in conf[option] or ():
-            args += ['--' + option.replace('_', '-'), path]
+def _parse_files(conf):
+    """Parse the configuration files of conf anew, without changing conf."""
     output = io.StringIO()
     try:
         # oslo.config prints what is wrong with an option that could also be
         # given on the command line, and exits.
         with contextlib.redirect_stderr(output):
-            init(args, fresh)
+            return conf._reload_config_files()
     except SystemExit as e:
         raise ValueError(' '.join(output.getvalue().split())) from e
+
+
+def reload(conf, load):
+    """Read the configuration files of conf again, all or nothing.
+
+    conf.mutate_config_files() applies and logs the new values before anybody
+    can check them. The files are therefore read once into an object of their
+    own, and what was checked there is handed to it, not the files: they may
+    have changed in the meantime. oslo.config has no public way to do that.
+
+    :param load: called with a ConfigOpts that has the new values; raises an
+                 exception if they cannot be used.
+    :returns: what load has returned.
+    :raises Exception: if anything in the files is wrong; conf has its
+                       previous values then.
+    """
+    parsed = _parse_files(conf)
+    trial = cfg.ConfigOpts()
+    register_opts(trial)
+    logging.register_options(trial)
+    trial(args=[], default_config_files=[], default_config_dirs=[])
+    trial._namespace = parsed
     # A value is only checked when it is read.
-    for value in fresh.values():
+    for value in trial.values():
         if isinstance(value, cfg.ConfigOpts.GroupAttr):
             dict(value)
-    return fresh
+    loaded = load(trial)
+
+    conf._reload_config_files = lambda: parsed
+    try:
+        # This warns about changed options that need a restart.
+        conf.mutate_config_files()
+    finally:
+        del conf._reload_config_files
+    return loaded
 
 
 def _entries(values):

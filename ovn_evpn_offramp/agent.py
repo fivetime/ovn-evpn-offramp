@@ -227,12 +227,7 @@ class Agent:
         If anything in them is wrong, all options keep their values.
         """
         try:
-            # Checked first: the next step logs every changed option, and
-            # compares with these values the next time.
-            Options.load(config.read_again(self.conf))
-            # This warns about changed options that need a restart.
-            self.conf.mutate_config_files()
-            options = Options.load(self.conf)
+            options = config.reload(self.conf, Options.load)
         except (Exception, SystemExit) as e:
             LOG.error('reload rejected, previous configuration stays in '
                       'effect: %s: %s', type(e).__name__, e)
