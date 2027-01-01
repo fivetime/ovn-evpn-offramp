@@ -226,6 +226,7 @@ class Agent:
 
         If anything in them is wrong, all options keep their values.
         """
+        reason = None
         try:
             # Checked first: the next step logs every changed option, and
             # compares with these values the next time.
@@ -234,8 +235,11 @@ class Agent:
             self.conf.mutate_config_files()
             options = Options.load(self.conf)
         except (Exception, SystemExit) as e:
+            reason = '%s: %s' % (type(e).__name__, e)
+        if reason is not None:
+            # Not while the exception is handled: oslo.log would add it again.
             LOG.error('reload rejected, previous configuration stays in '
-                      'effect: %s: %s', type(e).__name__, e)
+                      'effect: %s', reason)
             return
         with self._lock:
             # No reconciliation sees a part of the new options only.

@@ -11,6 +11,7 @@
 # limitations under the License.
 
 import dataclasses
+import io
 import ipaddress
 import logging
 import os
@@ -21,7 +22,10 @@ import time
 import unittest
 from unittest import mock
 
+from oslo_config import cfg
 from oslo_config.sources import _uri
+from oslo_log import formatters
+from oslo_log import log
 
 from ovn_evpn_offramp import agent
 from ovn_evpn_offramp.backends import base
@@ -551,6 +555,38 @@ class TestReload(AgentTestCase):
                 a.reload()
         self.assertIn('configuration reloaded', logs.output[0])
         self.assertEqual(before, a.options)
+
+    def test_rejected_reload_logs_the_reason_once(self):
+        # oslo.log itself adds an exception that is being handled.
+        a = self._agent()
+        conf = cfg.ConfigOpts()
+        log.register_options(conf)
+        conf([], default_config_files=[], default_config_dirs=[])
+        output = io.StringIO()
+        handler = logging.StreamHandler(output)
+        handler.setFormatter(formatters.ContextFormatter(config=conf))
+        logger = logging.getLogger('ovn_evpn_offramp.agent')
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+
+        def garbage():
+            with open(self.path, 'w') as f:
+                f.write('garbage\n')
+        for reason, change in (
+                ('reconcile_interval',
+                 lambda: self._configure(reconcile_interval=0)),
+                ('garbage', garbage),
+                (self.path, lambda: os.unlink(self.path)),
+                ('everything',
+                 lambda: self._configure(automatic_removal='everything'))):
+            with self.subTest(reason=reason):
+                output.seek(0)
+                output.truncate()
+                change()
+                a.reload()
+                text = output.getvalue()
+                self.assertEqual(1, text.count('reload rejected'), text)
+                self.assertEqual(1, text.count(reason), text)
 
     def test_reload_checks_the_options_of_the_log(self):
         a = self._agent()
