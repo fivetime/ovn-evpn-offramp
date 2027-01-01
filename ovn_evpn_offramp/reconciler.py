@@ -753,13 +753,14 @@ class Reconciler:
         :returns: whether something is gone that can be in the way of an
                   addition.
         """
-        due = self._due(unwanted, manual, hold_time, report)
-        by_hand = [pair for pair in due if pair in manual]
-        due = [pair for pair in due if pair not in manual]
         # Objects on unconfigured devices cannot be deleted: leave them out.
         owned = collections.Counter(
             kind for kind in base.KINDS for obj in self._owned(kind)
             if self._configured(obj, devices))
+        due = self._due(unwanted, manual, owned, hold_time, bulk_hold_time,
+                        report)
+        by_hand = [pair for pair in due if pair in manual]
+        due = [pair for pair in due if pair not in manual]
         self._report_manual(
             [(kind, obj) for kind, obj in by_hand
              if kind in deletable and not actual.gone(kind, obj)], report)
@@ -835,7 +836,8 @@ class Reconciler:
                 return new
         return None
 
-    def _due(self, unwanted, manual, hold_time, report):
+    def _due(self, unwanted, manual, owned, hold_time, bulk_hold_time,
+             report):
         """Update the hold timers and return what has passed the hold time.
 
         The timers do not depend on what this run can list or delete: the
@@ -848,17 +850,31 @@ class Reconciler:
         for key in set(timers) - {repr(obj) for _, obj in unwanted}:
             del timers[key]
 
+        for _, obj in unwanted:
+            # Not later than now, should the clock have been set back.
+            timers[repr(obj)] = min(timers.get(repr(obj), report.time),
+                                    report.time)
+        # What is unwanted now will be due together, see _refuse_bulk().
+        end = report.time - hold_time - bulk_hold_time
+        bulk = bulk_hold_time > 0 and self._is_bulk(
+            [(kind, obj) for kind, obj in unwanted
+             if (kind, obj) not in manual or timers[repr(obj)] > end], owned)
+
         due = []
         for kind, obj in unwanted:
-            # Not later than now, should the clock have been set back.
-            since = min(timers.get(repr(obj), report.time), report.time)
-            timers[repr(obj)] = since
-            if report.time - since < hold_time:
-                report.held.append('%s: not wanted any more, %s after %g s' % (
-                    _text(obj), 'to be removed by hand'
-                    if (kind, obj) in manual else 'deleted', hold_time))
-            else:
+            if report.time - timers[repr(obj)] >= hold_time:
                 due.append((kind, obj))
+                continue
+            if (kind, obj) in manual:
+                rule = 'to be removed by hand after %g s' % hold_time
+            elif bulk:
+                rule = ('part of a bulk removal, deleted once all of it has '
+                        'been unwanted for %g s' % (hold_time +
+                                                    bulk_hold_time))
+            else:
+                rule = 'deleted after %g s' % hold_time
+            report.held.append('%s: not wanted any more, %s' % (_text(obj),
+                                                                rule))
         return due
 
     @staticmethod
