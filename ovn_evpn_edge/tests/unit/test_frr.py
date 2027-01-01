@@ -212,6 +212,49 @@ class FrrTestCase(unittest.TestCase):
                 change('192.0.2.0/24')
             self.assertIn('% Unknown command: network', str(error.exception))
 
+    def _rejecting(self, listing):
+        """Return an Frr that rejects changes; ``listing`` is what it shows.
+
+        An exception as ``listing`` is raised instead.
+        """
+        def run(argv):
+            self.calls.append(argv)
+            if argv[-1] != 'show running-config':
+                return '% Can\'t find static route specified\n'
+            if isinstance(listing, Exception):
+                raise listing
+            return listing
+        return frr.Frr(AS, run=run)
+
+    def test_remove_of_an_absent_prefix_is_no_error(self):
+        f = self._rejecting(section('router bgp %d' % AS))
+        f.remove('announcements', '198.51.100.0/24')
+        self.assertEqual(2, len(self.calls))
+
+    def test_remove_rejected_for_a_present_prefix_raises(self):
+        f = self._rejecting(section('router bgp %d' % AS))
+        # Compared as networks, not as text.
+        self.assertRaisesRegex(frr.FrrError, 'vtysh rejected',
+                               f.remove, 'announcements', '192.0.2.7/24')
+
+    def test_remove_raises_the_first_error_if_listing_fails(self):
+        failure = subprocess.CalledProcessError(
+            1, ['vtysh'], output=' neighbor LEAF password s3cret\n')
+        for listing in (failure, section('router bgp 65000') +
+                        ' neighbor LEAF password s3cret\n'):
+            f = self._rejecting(listing)
+            error = self.assertRaises(frr.FrrError)
+            with error:
+                f.remove('announcements', '198.51.100.0/24')
+            text = str(error.exception)
+            self.assertIn('vtysh rejected "no network 198.51.100.0/24"', text)
+            self.assertNotIn('s3cret', text)
+
+    def test_remove_of_a_bad_prefix_raises(self):
+        f = self._rejecting(section('router bgp %d' % AS))
+        self.assertRaisesRegex(frr.FrrError, 'invalid prefix',
+                               f.remove, 'announcements', 'bogus')
+
     def test_run_failure_raises_frr_error(self):
         for failure in (
                 subprocess.CalledProcessError(1, ['vtysh'], output='boom'),

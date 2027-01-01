@@ -453,7 +453,8 @@ class Reconciler:
 
         delete = {'addresses': self.kernel.del_address,
                   'routes': self.kernel.del_route,
-                  'announcements': self.frr.del_network}
+                  'announcements': functools.partial(self.frr.remove,
+                                                     'announcements')}
         deleted = []
         for kind, obj in due:
             if not actual.listed(kind, obj):

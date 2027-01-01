@@ -138,7 +138,18 @@ class Frr(base.Backend):
         raise ValueError('the frr backend cannot replace %s' % kind)
 
     def remove(self, kind, obj):
-        _method(self, kind, 'del_network')(obj)
+        delete = _method(self, kind, 'del_network')
+        try:
+            delete(obj)
+        except FrrError:
+            # bgpd rejects the removal of what is not there. Rather than
+            # rely on its wording, look whether the prefix is gone.
+            try:
+                gone = _normalise(obj) not in self.networks()
+            except (FrrError, ValueError):
+                gone = False
+            if not gone:
+                raise
 
     def networks(self):
         """Return the unicast networks of the instance.

@@ -195,6 +195,22 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual([N6], report.deleted)
         self.assertEqual({N4, N4B}, self.st.announcements)
 
+    def test_announcement_gone_just_before_its_removal_is_no_error(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        self._run(at=100)
+        delete = self.f.del_network
+
+        def vanish_first(prefix):
+            self.f.all_networks.discard(prefix)
+            delete(prefix)
+
+        with mock.patch.object(self.f, 'del_network', vanish_first):
+            report = self._run(at=130)
+        self.assertEqual([], report.errors)
+        self.assertEqual([N6], report.deleted)
+        self.assertEqual({N4, N4B}, self.st.announcements)
+
     def test_preexisting_identical_object_is_not_owned(self):
         self._use(fakes.FakeKernel({A4}, {R1}), fakes.FakeFrr({N4}))
         self._run()

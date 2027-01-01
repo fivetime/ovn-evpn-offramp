@@ -144,6 +144,9 @@ class _Vtysh:
                                       'router bgp %d' % self.bgp_as)
         head = ' %s\n' % family
         if command.startswith('no '):
+            # Like bgpd, which rejects the removal of what is not there.
+            if '  %s\n' % command[3:] not in self.running_config:
+                return "% Can't find static route specified\n"
             self.running_config = self.running_config.replace(
                 '  %s\n' % command[3:], '')
         elif '  %s\n' % command not in self.running_config:

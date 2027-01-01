@@ -169,4 +169,6 @@ class FakeFrr(base.Backend):
     def del_network(self, prefix):
         self.writes.append(('del_network', prefix))
         self._check_up()
-        self.all_networks.discard(prefix)
+        if prefix not in self.all_networks:
+            raise frr.FrrError("% Can't find static route specified")
+        self.all_networks.remove(prefix)
