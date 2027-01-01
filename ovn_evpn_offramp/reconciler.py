@@ -638,8 +638,11 @@ class Reconciler:
                              report):
             return False
 
+        # Not earlier, as it must count for the bulk guard until then.
+        end = report.time - hold_time - bulk_hold_time
         for kind, obj in by_hand:
-            if kind in deletable and actual.gone(kind, obj):
+            if (kind in deletable and actual.gone(kind, obj) and
+                    self.state.missing_since[repr(obj)] <= end):
                 self._forget_gone(kind, obj)
         deleted = []
         for kind, obj in due:

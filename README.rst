@@ -173,10 +173,12 @@ Some deletes are delayed or not done at all:
     ``announcements``. Otherwise a pool could stay announced, and attract
     traffic, without its gateway address. The agent does not start with such a
     list, and a reload rejects it.
-  * An object that is left to a person still makes others wait as a part of a
-    bulk removal, until it has been unwanted for the sum of both times itself.
-    The announcement of a pool is thus not withdrawn any earlier because
-    ``addresses`` is left out.
+  * What becomes unwanted together with an address that is left to a person
+    waits as long as it does by default. The address counts as a part of a bulk
+    removal until it has been unwanted for ``removal_hold_time`` plus
+    ``bulk_removal_hold_time``, and no longer after that. What becomes unwanted
+    later than the address can thus go sooner than it does by default, but
+    never before its own ``removal_hold_time``.
   * There is one exception, which is a change and no removal: a route whose
     destination is wanted with another next hop or device is replaced or moved
     whatever the option says. If the new route cannot be added after the old

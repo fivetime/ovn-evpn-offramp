@@ -834,10 +834,37 @@ class TestReconciler(unittest.TestCase):
             report = self._run(without(D, A4), at=t, automatic_removal=listed)
         self.assertEqual(self._manual(A4), report.manual)
         self.k.all_addresses.discard(A4)
-        report = self._run(without(D, A4), at=60, automatic_removal=listed)
+        # Until then it counts when other deletes are checked.
+        report = self._run_through(without(D, A4), 60, 629,
+                                   automatic_removal=listed)
+        self.assertEqual([], report.manual)
+        self.assertEqual(D.addresses, self.st.addresses)
+        self.assertEqual({repr(A4): 0}, self.st.missing_since)
+        report = self._run(without(D, A4), at=630, automatic_removal=listed)
         self.assertEqual([], report.manual + report.deleted + self._writes())
         self.assertEqual(D.addresses - {A4}, self.st.addresses)
         self.assertNotIn(repr(A4), self.st.missing_since)
+
+    def test_announcement_unwanted_after_an_address_that_is_gone(self):
+        # The address stops counting at 630; with the defaults it is 675.
+        for listed, end in ((base.KINDS, 675),
+                            ({'routes', 'announcements'}, 630)):
+            for gone_at in (0, 60):
+                with self.subTest(listed=listed, gone_at=gone_at):
+                    self.t = 0
+                    self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                    self._converge()
+                    for t in range(0, end, 15):
+                        if t == gone_at:
+                            self.k.all_addresses.discard(A4)
+                        gone = (A4, N4) if t >= 45 else (A4,)
+                        self._run(without(D, *gone), at=t,
+                                  automatic_removal=listed)
+                        self.assertEqual([], self._writes(), t)
+                    report = self._run(without(D, A4, N4), at=end,
+                                       automatic_removal=listed)
+                    self.assertEqual([N4], report.deleted)
+                    self.assertNotIn(A4, self.st.addresses)
 
     def test_manual_address_already_gone_counts_for_bulk_guard(self):
         # Such as after "netplan apply" while the data is bad.
