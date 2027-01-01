@@ -583,6 +583,10 @@ class Kernel(base.Backend):
         action = 'add address %s' % address.cidr
         with _netlink(address.device, action) as (ipr, index):
             args = _address_args(address)
+            network = ipaddress.ip_interface(address.cidr).network
+            if network.version == 4 and network.prefixlen < 31:
+                # As "ip address add ... brd +" and systemd-networkd do.
+                args['broadcast'] = network.broadcast_address.compressed
             self._outdate_all()
             try:
                 ipr.addr('add', index=index, **args)

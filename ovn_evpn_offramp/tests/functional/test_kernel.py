@@ -90,6 +90,19 @@ class KernelTestCase(unittest.TestCase):
             self.kernel.add_address(address)
         self.assertEqual({V4, V6}, self.kernel.addresses(DEVICE))
 
+    def test_add_address_v4_sets_the_broadcast_address(self):
+        # As "ip address add ... brd +" and systemd-networkd do.
+        self.kernel.add_address(model.Address(DEVICE, '198.51.100.1/24'))
+        self.assertIn('inet 198.51.100.1/24 brd 198.51.100.255 ',
+                      self._ip('-4', 'address', 'show', 'dev', DEVICE))
+
+    def test_add_address_v4_without_room_for_a_broadcast_address(self):
+        for cidr in ('198.51.100.8/31', '198.51.100.9/32'):
+            self.kernel.add_address(model.Address(DEVICE, cidr))
+        out = self._ip('-4', 'address', 'show', 'dev', DEVICE)
+        self.assertIn('inet 198.51.100.8/31 scope', out)
+        self.assertIn('inet 198.51.100.9/32 scope', out)
+
     def test_del_missing_address_is_noop(self):
         self.kernel.del_address(V4)
         self.kernel.del_address(V6)
