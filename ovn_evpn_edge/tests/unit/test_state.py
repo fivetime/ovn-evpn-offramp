@@ -88,23 +88,6 @@ class TestState(unittest.TestCase):
                 self.assertIsNone(loaded.guard_checked)
                 self.assertEqual({'192.0.2.0/24'}, loaded.announcements)
 
-    def test_bulk_since_of_earlier_versions_is_ignored(self):
-        saved = state.State(self.path)
-        saved.announcements = {'192.0.2.0/24'}
-        saved.save()
-        with open(self.path) as f:
-            data = json.load(f)
-        self.assertIsNone(data['bulk_since'])
-        for value in (99.25, None, 'now'):
-            with self.subTest(value=value):
-                self._write(json.dumps(dict(data, bulk_since=value)).encode())
-                loaded = state.State.load(self.path)
-                self.assertIsNone(loaded.load_error)
-                self.assertEqual({'192.0.2.0/24'}, loaded.announcements)
-        del data['bulk_since']
-        self._write(json.dumps(data).encode())
-        self.assertIsNone(state.State.load(self.path).load_error)
-
     def test_corrupt_file_is_empty_with_error(self):
         valid = {'version': 1, 'addresses': [], 'routes': [],
                  'announcements': ['192.0.2.0/24'], 'missing_since': {},

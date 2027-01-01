@@ -131,8 +131,6 @@ class State:
             'routes': _dump_objects(self.routes),
             'announcements': sorted(self.announcements),
             'missing_since': self.missing_since,
-            # Not used any more, but earlier versions insist on it.
-            'bulk_since': None,
             'guard_checked': self.guard_checked,
             'report': self.report,
         }
