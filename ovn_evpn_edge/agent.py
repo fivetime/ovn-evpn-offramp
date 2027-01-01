@@ -20,11 +20,13 @@ reconciler makes the backends change anything, for a difference it has found.
 """
 
 import dataclasses
+import functools
 import logging
 import math
 import threading
 import time
 
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge import config
 from ovn_evpn_edge import events
 from ovn_evpn_edge import model
@@ -119,8 +121,20 @@ class Agent:
         self.pending.nb_changed()
 
     def target_changed(self, target_name, kinds):
-        """Tell the loop that objects of these kinds may have changed."""
-        self.pending.target_changed(target_name, kinds)
+        """Tell the loop that objects of these kinds may have changed.
+
+        Names that do not exist are logged and otherwise ignored.
+        """
+        if target_name not in {target.name for target in self.targets}:
+            LOG.warning('ignoring a change of the unknown target %r',
+                        target_name)
+            return
+        kinds = frozenset(kinds)
+        unknown = kinds.difference(base.KINDS)
+        if unknown:
+            LOG.warning('ignoring a change of unknown kinds at %s: %s',
+                        target_name, ', '.join(sorted(map(repr, unknown))))
+        self.pending.target_changed(target_name, kinds - unknown)
 
     def request_reload(self):
         """Tell the loop to call reload()."""
@@ -186,10 +200,13 @@ class Agent:
                 return (sync_id is not None and
                         sync_id == self.nb.sync_id() and
                         self.nb.snapshot() == target.snapshot)
-            except Exception as e:
-                # The full run that follows copes with it or logs it.
+            except RuntimeError as e:
+                # The connection was lost; the full run that follows copes.
                 LOG.debug('cannot compare the OVN NB data: %s', e)
-                return False
+            except Exception as e:
+                LOG.warning('cannot compare the OVN NB data: %s: %s',
+                            type(e).__name__, e)
+            return False
 
     def reload(self):
         """Read the configuration files again and reconcile every target.
@@ -220,25 +237,55 @@ class Agent:
             return
         # Before anything is looked at: a later event asks for another run.
         self.pending.take_kinds(target.name, kinds)
+        failed = False
         try:
             self.reconcile_once(kinds, target)
         except Exception:
             LOG.exception('reconciliation failed, trying again later')
+            failed = True
         finished = self._loop_clock()
         if kinds is None:
             target.last_full = finished
-        if kinds is None or 'announcements' in kinds:
+            # Full runs that keep failing must not put off the runs for the
+            # announcements, which may still work.
+            if not failed:
+                target.last_announcements = finished
+        elif 'announcements' in kinds:
             target.last_announcements = finished
+
+    def _watch(self, target):
+        """Let the backends of a target report changes."""
+        for backend in target.distinct_backends():
+            try:
+                backend.watch(
+                    functools.partial(self.target_changed, target.name),
+                    lambda: configured_devices(target.settings))
+            except Exception:
+                LOG.exception('cannot watch the %s backend, its changes are '
+                              'only found by the periodic runs', backend.name)
+
+    def _close(self, target):
+        for backend in target.distinct_backends():
+            try:
+                backend.close()
+            except Exception:
+                LOG.exception('cannot close the %s backend', backend.name)
 
     def run(self):
         """Work until stop() is called. Can be called once."""
         self.nb.start()
         try:
+            for target in self.targets:
+                self._watch(target)
             while not self.pending.stopping:
                 self._step()
         finally:
             LOG.info('stopping, addresses, routes and BGP announcements stay')
-            self.nb.stop()
+            try:
+                self.nb.stop()
+            finally:
+                for target in self.targets:
+                    self._close(target)
 
     def _step(self):
         """Do the first thing that is due, or wait until something may be.

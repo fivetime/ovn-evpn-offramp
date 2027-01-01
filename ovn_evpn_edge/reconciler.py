@@ -225,16 +225,17 @@ class Reconciler:
         :param guard_gap: seconds without an evaluation of the delete guards
                           after which their timers start over; must be longer
                           than the interval between runs.
-        :returns: a Report. The state file has that of the last full run, and
-                  under 'partial' the last one of the later partial runs for
-                  each set of kinds, by their sorted names joined with '+'.
+        :returns: a Report. The state file has that of the last full run,
+                  which is one with kinds=None, and under 'partial' the last
+                  one of the later partial runs for each set of kinds, by
+                  their sorted names joined with '+'.
         :raises ValueError: if kinds is empty or has an unknown kind.
         """
+        full = kinds is None
         kinds = frozenset(base.KINDS if kinds is None else kinds)
         if not kinds or not kinds.issubset(base.KINDS):
             raise ValueError('cannot reconcile the kinds %s' % sorted(kinds))
-        partial = (None if kinds.issuperset(base.KINDS)
-                   else '+'.join(sorted(kinds)))
+        partial = None if full else '+'.join(sorted(kinds))
         report = Report(time=self._now(), enforce=enforce,
                         nb_synced=nb_synced)
         # Read together with the time, before anything that takes long.

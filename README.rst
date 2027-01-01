@@ -81,14 +81,21 @@ Operations
 ----------
 
 What the agent adds is not in the configuration files of the system, so other
-tools can remove it. The agent puts it back, but not at once:
+tools can remove it. The agent puts it back, but not at once. The kernel tells
+it about changes to the configured devices, which are repaired within about two
+seconds. FRR does not, so the agent checks it periodically:
 
 * ``systemctl reload frr`` and a restart of FRR remove the ``network``
   statements of the agent. They are missing until the next check of FRR, up to
   ``announcement_reconcile_interval`` seconds later.
 * Recreating the bridge, for example with ``netplan apply``, removes the
-  addresses and routes of the agent. They are missing until the next full run,
-  up to ``reconcile_interval`` seconds later.
+  addresses and routes of the agent. They are back about two seconds after the
+  bridge is, or with the next full run, up to ``reconcile_interval`` seconds
+  later, should the agent have missed the change.
+
+A run that such a change in the kernel causes only adds and repairs. It never
+deletes anything and does not affect the delays below; deletes are left to the
+other runs.
 
 Some deletes are delayed or not done at all:
 

@@ -917,10 +917,17 @@ class TestLoopOrder(AgentTestCase):
 
     def test_error_while_comparing_the_nb_data_causes_a_full_run(self):
         real = self.nb.snapshot
-        self.nb.snapshot = mock.Mock(side_effect=[KeyError('x'), real()])
-        self.a.notify()
-        self._loop(3)
-        self.assertEqual([1], self._times(None))
+        for error, level in ((KeyError('x'), 'WARNING'),
+                             (RuntimeError('lost'), 'DEBUG')):
+            with self.subTest(error=error):
+                self.setUp()
+                self.nb.snapshot = mock.Mock(side_effect=[error, real()])
+                self.a.notify()
+                with self.assertLogs('ovn_evpn_edge.agent', 'DEBUG') as logs:
+                    self._loop(3)
+                self.assertEqual([1], self._times(None))
+                self.assertEqual(
+                    [level], [record.levelname for record in logs.records])
 
     def test_debounce_counts_from_the_first_event(self):
         for i in range(20):
@@ -1004,10 +1011,147 @@ class TestLoopOrder(AgentTestCase):
         with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
             self._loop(76)
         self.assertEqual([1], self._times(self.ROUTES))
-        self.assertEqual([15, 30, 45, 75], self._times(ANNOUNCEMENTS))
+        # The failed full run has not looked at the announcements.
+        self.assertEqual([15, 30, 45, 60, 75], self._times(ANNOUNCEMENTS))
         self.assertEqual([60], self._times(None))
-        self.assertEqual(6, len(logs.output))
+        self.assertEqual(7, len(logs.output))
         self.assertIn('boom', logs.output[0])
+
+    def test_failing_full_runs_do_not_starve_the_announcements(self):
+        self.a.options = dataclasses.replace(self.a.options,
+                                             reconcile_interval=10)
+
+        def run(*args, **kwargs):
+            if kwargs['kinds'] is None:
+                raise RuntimeError('boom')
+            return self._run(*args, **kwargs)
+        self.target.reconciler.run = run
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR'):
+            self._loop(61)
+        self.assertEqual([15, 30, 45, 60], self._times(ANNOUNCEMENTS))
+
+    def test_unknown_names_in_a_notification_are_dropped(self):
+        for target, kinds, pending in (
+                ('other', {'routes'}, None),
+                ('default', {'routes', 'neighbours', 'links'}, self.ROUTES),
+                ('default', {'neighbours'}, None)):
+            with self.subTest(target=target, kinds=kinds):
+                with self.assertLogs('ovn_evpn_edge.agent',
+                                     'WARNING') as logs:
+                    self.a.target_changed(target, kinds)
+                self.assertEqual(1, len(logs.output), logs.output)
+                self.assertEqual(('default',) if pending else (),
+                                 self.a.pending.targets())
+                self.assertEqual(pending or frozenset(),
+                                 self.a.pending.take_kinds('default'))
+
+
+class TestWatch(AgentTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.nb.start = lambda: self.calls.append('start')
+        self.nb.stop = lambda: self.calls.append('stop')
+        for backend in (self.k, self.f):
+            self._record(backend, 'watch')
+            self._record(backend, 'close')
+
+    def _record(self, backend, method):
+        real = getattr(backend, method)
+
+        def call(*args):
+            self.calls.append((method, backend.name))
+            return real(*args)
+        setattr(backend, method, call)
+
+    def _watched(self, **options):
+        """Run an agent and return it with the recorded watch arguments."""
+        a = self._agent(**options)
+        self._start(a)
+        self.assertTrue(wait_for(lambda: len(self._writes()) == 8))
+        (notify, devices), = self.k.watches
+        return a, notify, devices
+
+    def test_each_backend_is_watched_and_closed_once(self):
+        a = self._agent()
+        a.stop()
+        a.run()
+        self.assertEqual(
+            ['start', ('watch', 'kernel'), ('watch', 'frr'),
+             'stop', ('close', 'kernel'), ('close', 'frr')], self.calls)
+        self.assertEqual([], self._writes())
+
+    def test_backends_are_closed_whatever_fails(self):
+        self.nb.stop = mock.Mock(side_effect=RuntimeError('stop'))
+        self.k.close = mock.Mock(side_effect=RuntimeError('close'))
+        a = self._agent()
+        a.stop()
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
+            self.assertRaisesRegex(RuntimeError, 'stop', a.run)
+        self.assertEqual(1, len(logs.output))
+        self.k.close.assert_called_once_with()
+        self.assertIn(('close', 'frr'), self.calls)
+
+    def test_agent_runs_without_a_watch_that_fails(self):
+        self.k.watch = mock.Mock(side_effect=RuntimeError('no watch'))
+        a = self._agent()
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
+            thread = self._start(a)
+            self.assertTrue(wait_for(lambda: len(self._writes()) == 8))
+        self.assertIn('no watch', logs.output[0])
+        self.assertIn(('watch', 'frr'), self.calls)
+        a.stop()
+        thread.join(5)
+        self.assertIn(('close', 'kernel'), self.calls)
+
+    def test_notification_causes_a_run_for_its_kinds(self):
+        a = self._agent()
+        kinds = []
+        real = a.targets[0].reconciler.run
+
+        def run(*args, **kwargs):
+            report = real(*args, **kwargs)
+            kinds.append(kwargs['kinds'])
+            return report
+        a.targets[0].reconciler.run = run
+        with mock.patch.object(agent, 'DEBOUNCE', 0.01):
+            self._start(a)
+            self.assertTrue(wait_for(lambda: kinds))
+            self.k.watches[0][0](frozenset({'routes'}))
+            self.assertTrue(wait_for(lambda: len(kinds) > 1))
+        self.assertEqual([None, frozenset({'routes'})], kinds)
+
+    def test_watched_devices_follow_a_reload(self):
+        a, _, devices = self._watched()
+        self.assertEqual({DEVICE}, devices())
+        self._configure(static_gateway_addresses='192.0.2.1/24:br-static')
+        a.request_reload()
+        self.assertTrue(wait_for(
+            lambda: devices() == {DEVICE, 'br-static'}))
+
+    def test_notification_repairs_but_does_not_delete(self):
+        a = self._agent()
+        runs = self._record_runs(a)
+        with mock.patch.object(agent, 'DEBOUNCE', 0.01):
+            self._start(a)
+            self.assertTrue(wait_for(lambda: runs == [False]))
+            # One route is not wanted any more, and then due to be deleted.
+            self.nb.snap = dataclasses.replace(self.nb.snap, routers=tuple(
+                r for r in self.nb.snap.routers if r.name != 'r2'))
+            a.notify()
+            self.assertTrue(wait_for(lambda: runs == [False, False]))
+            self.t += 31
+            self._clear_writes()
+            lost = min(self.k.all_addresses, key=repr)
+            self.k.all_addresses.discard(lost)
+            self.k.watches[0][0](frozenset({'addresses', 'routes'}))
+            self.assertTrue(wait_for(lambda: runs == [False, False, True]))
+            self.assertEqual([('add_address', lost)], self._writes())
+            a.request_reload()
+            self.assertTrue(wait_for(lambda: len(runs) == 4))
+        self.assertEqual(['add_address', 'del_route'],
+                         [name for name, _ in self._writes()])
 
 
 class TestOptions(AgentTestCase):

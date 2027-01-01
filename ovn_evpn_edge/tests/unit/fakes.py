@@ -30,7 +30,7 @@ class FakeKernel(base.Backend):
     raise a plain KernelError; a (method, object) pair there only does so for
     that object. The objects in ``appearing`` are added by somebody else just
     before the agent adds them. ``capabilities`` replaces those of the real
-    one.
+    one. ``watches`` has the (notify, devices) of every call of watch().
     """
 
     name = kernel.Kernel.name
@@ -51,12 +51,16 @@ class FakeKernel(base.Backend):
         self.fail_writes = set()
         self.appearing = set()
         self.writes = []
+        self.watches = []
 
     def wipe(self):
         """Drop everything, as a restart of the network service would."""
         self.all_addresses.clear()
         self.all_routes.clear()
         self.owned_proto.clear()
+
+    def watch(self, notify, devices):
+        self.watches.append((notify, devices))
 
     def _look_up(self, device):
         if device in self.fail_devices:

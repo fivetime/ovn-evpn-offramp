@@ -9,19 +9,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Read and write the addresses and routes of one device over netlink."""
+"""Read, write and watch the addresses and routes of devices over netlink."""
 
 import contextlib
 import errno
 import ipaddress
+import logging
 import socket
+import threading
 
 import pyroute2
 from pyroute2.netlink.exceptions import NetlinkDecodeError
 from pyroute2.netlink.exceptions import NetlinkError
+from pyroute2.netlink import rtnl
 
 from ovn_evpn_edge.backends import base
 from ovn_evpn_edge import model
+
+LOG = logging.getLogger(__name__)
 
 # Protocol number of the routes the agent adds, so that "ip route show proto"
 # tells them apart from the others.
@@ -33,6 +38,19 @@ _UNICAST = 1
 _IFA_F_SECONDARY = 0x01
 _ROUTE_TYPES = {1: 'unicast', 6: 'blackhole', 7: 'unreachable',
                 8: 'prohibit'}
+
+_WATCH_GROUPS = (rtnl.RTMGRP_LINK |
+                 rtnl.RTMGRP_IPV4_IFADDR | rtnl.RTMGRP_IPV6_IFADDR |
+                 rtnl.RTMGRP_IPV4_ROUTE | rtnl.RTMGRP_IPV6_ROUTE)
+_LINK_MESSAGES = (rtnl.RTM_NEWLINK, rtnl.RTM_DELLINK)
+_ADDRESS_MESSAGES = (rtnl.RTM_NEWADDR, rtnl.RTM_DELADDR)
+_ROUTE_MESSAGES = (rtnl.RTM_NEWROUTE, rtnl.RTM_DELROUTE)
+_ROUTES = frozenset({'routes'})
+_ADDRESSES_AND_ROUTES = frozenset({'addresses', 'routes'})
+# Seconds after which the watcher looks whether it has to end.
+_POLL_INTERVAL = 0.5
+# Seconds to wait before subscribing again after an error.
+_RETRY_INTERVAL = 1.0
 
 
 class KernelError(base.BackendError):
@@ -133,12 +151,15 @@ def _route_args(route, index):
             'table': _MAIN_TABLE}
 
 
+def _in_main_table(message):
+    return (message.get_attr('RTA_TABLE') or message['table']) == _MAIN_TABLE
+
+
 def _main_routes(ipr, family):
     """Yield (destination network, message) for the main table."""
     unspecified = '0.0.0.0' if family == socket.AF_INET else '::'
     for message in ipr.get_routes(family=family):
-        if (message.get_attr('RTA_TABLE') or
-                message['table']) != _MAIN_TABLE:
+        if not _in_main_table(message):
             continue
         # A default route carries no destination.
         yield ipaddress.ip_network('%s/%d' % (
@@ -224,6 +245,113 @@ def _next_hops(message):
     return [(message.get_attr('RTA_OIF'), message.get_attr('RTA_GATEWAY'))]
 
 
+class _Watcher:
+    """A thread that tells when somebody changes a configured device.
+
+    It only filters what the kernel reports and never looks at addresses or
+    routes itself. See Backend.watch() for the parameters.
+    """
+
+    def __init__(self, notify, devices):
+        self._notify = notify
+        self._devices = devices
+        # The device names by index: only messages about a link have the name,
+        # and that of a renamed device has the new one.
+        self._names = {}
+        self._tried = threading.Event()
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='kernel-watch',
+                                        daemon=True)
+
+    def start(self):
+        """Start the thread and wait until it has tried to subscribe.
+
+        Unless that has failed, no later change is missed.
+        """
+        self._thread.start()
+        self._tried.wait()
+
+    def stop(self):
+        """End the thread."""
+        self._stopping.set()
+        self._thread.join(2)
+
+    def _run(self):
+        lost = False
+        while not self._stopping.is_set():
+            try:
+                with pyroute2.IPRSocket() as sock:
+                    sock.bind(_WATCH_GROUPS)
+                    sock.socket.settimeout(_POLL_INTERVAL)
+                    # After bind(), so that no later name is missed.
+                    self._names = dict(socket.if_nameindex())
+                    self._tried.set()
+                    if lost:
+                        lost = False
+                        self._send(_ADDRESSES_AND_ROUTES)
+                    self._receive(sock)
+            except Exception as e:
+                if not lost:
+                    LOG.warning('changes in the kernel are not noticed at the '
+                                'moment, subscribing again: %s: %s',
+                                type(e).__name__, e)
+                lost = True
+                self._tried.set()
+                self._stopping.wait(_RETRY_INTERVAL)
+
+    def _receive(self, sock):
+        """Handle messages until told to stop; errors of the socket raise."""
+        while not self._stopping.is_set():
+            try:
+                messages = sock.get()
+            except TimeoutError:
+                continue
+            for message in messages:
+                try:
+                    kinds = self._affected(message)
+                except Exception:
+                    LOG.exception('cannot tell what has changed in the kernel')
+                    continue
+                if kinds:
+                    self._send(kinds)
+
+    def _send(self, kinds):
+        try:
+            self._notify(kinds)
+        except Exception:
+            LOG.exception('cannot report a change in the kernel')
+
+    def _affected(self, message):
+        """Return the kinds that may need a repair after this change."""
+        message_type = message['header']['type']
+        if message_type in _LINK_MESSAGES:
+            names = self._update_names(message, message_type)
+            if not names.isdisjoint(self._devices()):
+                return _ADDRESSES_AND_ROUTES
+        elif message_type in _ADDRESS_MESSAGES:
+            if self._names.get(message['index']) in self._devices():
+                return _ADDRESSES_AND_ROUTES
+        elif message_type in _ROUTE_MESSAGES and _in_main_table(message):
+            if message['proto'] == ROUTE_PROTO:
+                return _ROUTES
+            names = {self._names.get(oif) for oif, _ in _next_hops(message)}
+            if not names.isdisjoint(self._devices()):
+                return _ROUTES
+        return None
+
+    def _update_names(self, message, message_type):
+        """Return the names of a link, before and after the change."""
+        index = message['index']
+        name = message.get_attr('IFLA_IFNAME')
+        names = {self._names.get(index), name}
+        if message_type == rtnl.RTM_NEWLINK:
+            self._names[index] = name
+        # A port that leaves a bridge is also reported as a deleted link.
+        elif message['family'] != socket.AF_BRIDGE:
+            self._names.pop(index, None)
+        return names
+
+
 def _method(backend, kind, addresses, routes):
     """Return the method of the backend that serves the kind."""
     if kind == 'addresses':
@@ -243,7 +371,10 @@ class Kernel(base.Backend):
     name = 'kernel'
     kinds = frozenset({'addresses', 'routes'})
     capabilities = base.Capabilities(replace=frozenset({'routes'}),
-                                     scoped=kinds)
+                                     scoped=kinds, notifies=True)
+
+    def __init__(self):
+        self._watcher = None
 
     def list(self, kind, scope):
         return _method(self, kind, 'addresses', 'routes')(scope)
@@ -258,6 +389,22 @@ class Kernel(base.Backend):
 
     def remove(self, kind, obj):
         _method(self, kind, 'del_address', 'del_route')(obj)
+
+    def watch(self, notify, devices):
+        """Report changes that concern the configured devices, from a thread.
+
+        The own changes of the agent are reported as well.
+
+        :raises RuntimeError: if called a second time.
+        """
+        if self._watcher is not None:
+            raise RuntimeError('the kernel is being watched already')
+        self._watcher = _Watcher(notify, devices)
+        self._watcher.start()
+
+    def close(self):
+        if self._watcher is not None:
+            self._watcher.stop()
 
     def addresses(self, device):
         """Return the global addresses of the device."""

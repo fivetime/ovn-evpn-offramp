@@ -1190,10 +1190,15 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(['routes'], list(report.actual))
         self.assertEqual([], report.errors + report.problems)
 
-    def test_all_kinds_are_a_full_run(self):
-        report = self._run(kinds=set(base.KINDS))
-        self.assertEqual(8, len(report.added))
-        self.assertEqual({**report.to_dict(), 'partial': {}}, self.st.report)
+    def test_all_kinds_by_name_are_stored_as_a_partial_run(self):
+        full = self._run(at=1)
+        self.k.wipe()
+        report = self._run(at=2, kinds=set(base.KINDS))
+        self.assertEqual(5, len(report.added))
+        self.assertEqual(
+            {**full.to_dict(), 'partial': {
+                'addresses+announcements+routes': report.to_dict()}},
+            self.st.report)
 
     def _own_four_routes(self):
         """Let the agent own an address, four routes and an announcement."""
