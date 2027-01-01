@@ -137,7 +137,7 @@ class Agent:
     def reconcile_once(self, frr_only=False):
         """Reconcile now and return the Report.
 
-        With frr_only the NB data of the last full run is used. A network of
+        With frr_only the NB data of the last full run is used. The prefix of
         a new pool is thus never announced before its address is added. The
         data only counts as synchronised while the connection it came from
         lasts.
@@ -236,7 +236,7 @@ class Agent:
             while not self._stopping:
                 self._step()
         finally:
-            LOG.info('stopping, addresses, routes and BGP networks stay')
+            LOG.info('stopping, addresses, routes and BGP announcements stay')
             self.nb.stop()
 
     def _step(self):

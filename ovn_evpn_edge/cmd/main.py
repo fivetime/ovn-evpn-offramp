@@ -33,7 +33,7 @@ _COMMAND = cfg.StrOpt('command', positional=True, required=False,
 
 _LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
           'contested', 'conflicts', 'errors', 'problems')
-_KINDS = ('addresses', 'routes', 'networks')
+_KINDS = ('addresses', 'routes', 'announcements')
 
 
 def _check_tls_files(ovn):
@@ -109,7 +109,7 @@ def _format_list(name, entries):
 
 
 def _format_objects(name, objects):
-    """Format lists of addresses, routes and networks as one list."""
+    """Format lists of addresses, routes and announcements as one list."""
     return _format_list(name, [entry for kind in _KINDS
                                for entry in objects.get(kind, ())])
 
@@ -133,7 +133,7 @@ def format_status(report, now, owned=None):
 
     :param now: the current time, for the age of the report.
     :param owned: what the agent has added, as lists of strings under
-                  'addresses', 'routes' and 'networks'.
+                  'addresses', 'routes' and 'announcements'.
     """
     check = report.get('frr_check')
     if set(report) - {'frr_check'}:
@@ -149,7 +149,7 @@ def format_status(report, now, owned=None):
     if owned is not None:
         lines += _format_objects('owned', owned)
     if check:
-        # A later run that only looked at the networks in FRR.
+        # A later run that only looked at the announcements in FRR.
         lines.append('frr_check: %s' % _format_time(check.get('time'), now))
         lines += ['  ' + line for line in _format_run(check)]
     return '\n'.join(lines)
@@ -170,7 +170,7 @@ def _status(path):
     owned = {
         'addresses': sorted(map(repr, st.addresses)),
         'routes': sorted(map(repr, st.routes)),
-        'networks': sorted(st.networks)}
+        'announcements': sorted(st.announcements)}
     print(format_status(st.report, time.time(), owned))
     return 0
 

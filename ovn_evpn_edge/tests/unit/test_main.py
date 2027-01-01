@@ -272,7 +272,7 @@ class TestStatus(MainTestCase):
             self.t).astimezone().isoformat(timespec='seconds'), check)
         self.assertIn('frr is down', check)
 
-        # FRR has restarted and forgotten a network.
+        # FRR has restarted and forgotten an announcement.
         self.f.down = False
         lost = min(self.f.all_networks)
         self.f.all_networks.discard(lost)
@@ -304,7 +304,7 @@ class TestStatus(MainTestCase):
         # Written by another version of the agent.
         text = main.format_status(
             {'time': 1000, 'errors': ['boom'],
-             'frr_check': {'added': ['a network']}}, 1042)
+             'frr_check': {'added': ['a prefix']}}, 1042)
         self.assertIn('(42 s ago)', text)
         self.assertIn('mode: unknown', text)
         self.assertIn('nb_synced: unknown', text)
@@ -312,7 +312,7 @@ class TestStatus(MainTestCase):
         self.assertIn('contested: 0', text)
         self.assertIn('- boom', text)
         self.assertIn('frr_check: unknown', text)
-        self.assertIn('- a network', text)
+        self.assertIn('- a prefix', text)
         self.assertIn('mode: observe',
                       main.format_status({'enforce': False}, 0))
 

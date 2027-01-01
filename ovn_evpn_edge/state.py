@@ -41,7 +41,7 @@ def _parse_objects(cls, items):
     return objects
 
 
-def _check_values(addresses, routes, networks):
+def _check_values(addresses, routes, announcements):
     """Check what a hand-edited file may have wrong.
 
     :raises ValueError: something is not an address or network.
@@ -53,8 +53,8 @@ def _check_values(addresses, routes, networks):
         if ipaddress.ip_address(route.via).version != dst.version:
             raise ValueError('next hop of another address family in %r'
                              % (route,))
-    for network in networks:
-        ipaddress.ip_network(network)
+    for prefix in announcements:
+        ipaddress.ip_network(prefix)
 
 
 def _dump_objects(objects):
@@ -76,7 +76,7 @@ class State:
         self.path = path
         self.addresses = set()
         self.routes = set()
-        self.networks = set()
+        self.announcements = set()
         self.missing_since = {}
         self.guard_checked = None
         self.report = {}
@@ -109,9 +109,10 @@ class State:
             raise ValueError('unknown version %.80r' % (data['version'],))
         self.addresses = _parse_objects(model.Address, data['addresses'])
         self.routes = _parse_objects(model.Route, data['routes'])
-        self.networks = {_check(network, str)
-                         for network in _check(data['networks'], list)}
-        _check_values(self.addresses, self.routes, self.networks)
+        self.announcements = {
+            _check(prefix, str)
+            for prefix in _check(data['announcements'], list)}
+        _check_values(self.addresses, self.routes, self.announcements)
         self.missing_since = {
             key: _check(since, (int, float))
             for key, since in _check(data['missing_since'], dict).items()}
@@ -128,7 +129,7 @@ class State:
             'version': VERSION,
             'addresses': _dump_objects(self.addresses),
             'routes': _dump_objects(self.routes),
-            'networks': sorted(self.networks),
+            'announcements': sorted(self.announcements),
             'missing_since': self.missing_since,
             # Not used any more, but earlier versions insist on it.
             'bulk_since': None,

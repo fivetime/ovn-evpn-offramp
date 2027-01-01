@@ -67,12 +67,12 @@ def claimed(network, *, victim=True):
 
 
 def without(desired, *objects):
-    """Return desired without some addresses, routes or networks."""
+    """Return desired without some addresses, routes or announcements."""
     return dataclasses.replace(
         desired,
         addresses=desired.addresses - set(objects),
         routes=desired.routes - set(objects),
-        networks=desired.networks - set(objects))
+        announcements=desired.announcements - set(objects))
 
 
 class TestReconciler(unittest.TestCase):
@@ -131,7 +131,7 @@ class TestReconciler(unittest.TestCase):
         self.f.writes.clear()
 
     def _owned(self):
-        return self.st.addresses | self.st.routes | self.st.networks
+        return self.st.addresses | self.st.routes | self.st.announcements
 
     def _writes(self):
         return self.k.writes + self.f.writes
@@ -167,25 +167,25 @@ class TestReconciler(unittest.TestCase):
             [call[0] for call in calls.mock_calls])
         self.assertEqual(D.addresses, self.st.addresses)
         self.assertEqual(D.routes, self.st.routes)
-        self.assertEqual(D.networks, self.st.networks)
+        self.assertEqual(D.announcements, self.st.announcements)
         self.assertEqual(8, len(report.added))
         self.assertEqual(D.addresses, self.k.all_addresses)
         self.assertEqual(D.routes, self.k.all_routes)
-        self.assertEqual(D.networks, self.f.all_networks)
+        self.assertEqual(D.announcements, self.f.all_networks)
 
     def test_new_route_uses_add_route_not_replace(self):
         self._run()
         self.assertEqual([('add_route', R1), ('add_route', R2)],
                          [w for w in self.k.writes if 'route' in w[0]])
 
-    def test_covered_network_not_announced(self):
+    def test_covered_prefix_not_announced(self):
         self._use(fakes.FakeKernel(), fakes.FakeFrr({AGGREGATE}))
         self._run()
         self.assertEqual([('add_network', N4), ('add_network', N4B)],
                          self.f.writes)
-        self.assertEqual({N4, N4B}, self.st.networks)
+        self.assertEqual({N4, N4B}, self.st.announcements)
 
-    def test_own_network_withdrawn_when_covered_by_foreign_one(self):
+    def test_own_announcement_withdrawn_when_covered_by_foreign_one(self):
         self._converge()
         self.f.all_networks.add(AGGREGATE)
         self.assertEqual(1, len(self._run(at=100).held))
@@ -193,14 +193,14 @@ class TestReconciler(unittest.TestCase):
         report = self._run(at=130)
         self.assertEqual([('del_network', N6)], self._writes())
         self.assertEqual([N6], report.deleted)
-        self.assertEqual({N4, N4B}, self.st.networks)
+        self.assertEqual({N4, N4B}, self.st.announcements)
 
     def test_preexisting_identical_object_is_not_owned(self):
         self._use(fakes.FakeKernel({A4}, {R1}), fakes.FakeFrr({N4}))
         self._run()
         self.assertEqual(5, len(self._writes()))
         self.assertEqual(
-            (D.addresses | D.routes | D.networks) - {A4, R1, N4},
+            (D.addresses | D.routes | D.announcements) - {A4, R1, N4},
             self._owned())
 
     def test_object_appearing_between_listing_and_add_is_not_owned(self):
@@ -291,12 +291,12 @@ class TestReconciler(unittest.TestCase):
                          self._names())
         self.assertEqual(8, len(self._owned()))
 
-    def test_owned_network_readded_after_frr_restart(self):
+    def test_owned_announcement_readded_after_frr_restart(self):
         self._converge()
         self.f.all_networks.clear()
         self._run(frr_only=True)
-        self.assertEqual(D.networks, self.f.all_networks)
-        self.assertEqual(D.networks, self.st.networks)
+        self.assertEqual(D.announcements, self.f.all_networks)
+        self.assertEqual(D.announcements, self.st.announcements)
 
     def test_desired_none_only_restores_owned(self):
         self.st.routes = {R1}
@@ -404,7 +404,7 @@ class TestReconciler(unittest.TestCase):
             NOTHING, R1, *(D.addresses - {A6}))
 
     def test_all_addresses_are_bulk(self):
-        # The routes and networks are there, only the gateways are not.
+        # The routes and announcements are there, only the gateways are not.
         self._use(fakes.FakeKernel(), fakes.FakeFrr({N4, N4B, N6}))
         self._run()
         self.assertEqual(5, len(self._owned()))
@@ -441,7 +441,7 @@ class TestReconciler(unittest.TestCase):
         self._assert_refused_until_persistent(without(D, A4), A4)
 
     def test_all_of_a_kind_is_bulk(self):
-        for objects in (D.routes, D.networks):
+        for objects in (D.routes, D.announcements):
             with self.subTest(objects=objects):
                 self._use(fakes.FakeKernel(), fakes.FakeFrr())
                 self._run(at=0)
@@ -473,7 +473,7 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(8, len(report.refused))
 
     def test_frr_failure_does_not_get_around_bulk_guard(self):
-        self.st.networks = {N4, N4B, N6}
+        self.st.announcements = {N4, N4B, N6}
         self.st.routes = {R1, R2}
         self.k.all_routes = {R1, R2}
         self.k.owned_proto = {R1, R2}
@@ -483,7 +483,7 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual([], self._writes())
         self.assertEqual(5, len(report.refused))
 
-    def test_delete_order_is_networks_routes_addresses(self):
+    def test_delete_order_is_announcements_routes_addresses(self):
         self._converge()
         writes = self.k.writes = self.f.writes = []
         self._run_until_persistent(without(D, A4, R1, N4))
@@ -517,13 +517,13 @@ class TestReconciler(unittest.TestCase):
         self._converge()
         self._run(without(D, N4), at=0)
         with mock.patch.object(self.f, 'networks', side_effect=[
-                set(D.networks), frr.FrrError('gone')]):
+                set(D.announcements), frr.FrrError('gone')]):
             report = self._run(without(D, N4), at=31)
         self.assertEqual([], report.deleted)
         self.assertEqual(1, len(report.errors))
         self.assertIn(N4, report.errors[0])
         self.assertIn('cannot check', report.errors[0])
-        self.assertIn(N4, self.st.networks)
+        self.assertIn(N4, self.st.announcements)
 
     def test_refused_address_delete_keeps_ownership(self):
         self._converge()
@@ -660,8 +660,8 @@ class TestReconciler(unittest.TestCase):
         report = self._run()
         self._assert_mentions(DEVICE, report.errors)
         self.assertEqual([], self.k.writes)
-        self.assertEqual(D.networks, self._owned())
-        self.assertEqual(['networks'], list(report.actual))
+        self.assertEqual(D.announcements, self._owned())
+        self.assertEqual(['announcements'], list(report.actual))
         self.k.fail_devices = set()
         self.assertEqual([], self._run().errors)
         self.assertEqual(8, len(self._owned()))
@@ -679,7 +679,7 @@ class TestReconciler(unittest.TestCase):
         report = self._run()
         self.assertEqual(3, len(report.errors))
         self._assert_mentions(repr(A4), report.errors)
-        self.assertEqual(D.routes | D.networks, self._owned())
+        self.assertEqual(D.routes | D.announcements, self._owned())
 
     def test_frr_down_kernel_part_still_reconciled(self):
         self.f.down = True
@@ -688,10 +688,10 @@ class TestReconciler(unittest.TestCase):
         self._assert_mentions('frr', report.errors)
         self.assertEqual([], self.f.writes)
         self.assertEqual([], report.problems)
-        self.assertNotIn('networks', report.actual)
+        self.assertNotIn('announcements', report.actual)
         self.f.down = False
         self._run()
-        self.assertEqual(D.networks, self.st.networks)
+        self.assertEqual(D.announcements, self.st.announcements)
 
     def test_frr_networks_error_means_no_frr_writes_but_timers_run(self):
         self._converge()
@@ -709,9 +709,9 @@ class TestReconciler(unittest.TestCase):
                 self._assert_mentions('no bgp', report.errors)
                 self.assertEqual(timers, self.st.missing_since)
         self.assertEqual([], self._writes())
-        self.assertEqual(D.networks, self.st.networks)
+        self.assertEqual(D.announcements, self.st.announcements)
 
-    def test_network_wanted_again_during_frr_outage_clears_its_timer(self):
+    def test_announcement_wanted_again_in_frr_outage_clears_timer(self):
         self._converge()
         self._run(without(D, N4), at=0)
         self.f.down = True
@@ -723,11 +723,11 @@ class TestReconciler(unittest.TestCase):
 
     # Reporting
 
-    def test_frr_only_touches_only_networks(self):
+    def test_frr_only_touches_only_announcements(self):
         report = self._run(frr_only=True)
         self.assertEqual([], self.k.writes)
-        self.assertEqual(D.networks, self._owned())
-        self.assertEqual(['networks'], list(report.actual))
+        self.assertEqual(D.announcements, self._owned())
+        self.assertEqual(['announcements'], list(report.actual))
 
     def test_observe_writes_nothing_but_reports(self):
         report = self._run(enforce=False)
@@ -772,13 +772,14 @@ class TestReconciler(unittest.TestCase):
     def test_report_lists_desired_and_actual(self):
         self._use(*today())
         report = self._run()
-        self.assertEqual(sorted(D.networks), report.desired['networks'])
+        self.assertEqual(sorted(D.announcements),
+                         report.desired['announcements'])
         self.assertEqual(sorted(map(repr, D.routes)),
                          report.desired['routes'])
         self.assertEqual(sorted(map(repr, D.addresses)),
                          report.actual['addresses'])
         self.assertEqual(sorted([N4, N4B, AGGREGATE]),
-                         report.actual['networks'])
+                         report.actual['announcements'])
         self.assertEqual(report.to_dict(),
                          json.loads(json.dumps(report.to_dict())))
 
@@ -1065,9 +1066,9 @@ class TestReconciler(unittest.TestCase):
         self._run(NOTHING, at=0)
         report = self._run_through(NOTHING, 31, 629)
         self.assertEqual(8, len(report.refused))
-        self.assertEqual(D.networks, self.f.all_networks)
+        self.assertEqual(D.announcements, self.f.all_networks)
         report = self._run(NOTHING, at=631)
-        self.assertEqual(sorted(D.networks), report.deleted)
+        self.assertEqual(sorted(D.announcements), report.deleted)
         self.assertEqual(set(), self._owned())
 
     def test_frr_only_run_keeps_last_full_report(self):

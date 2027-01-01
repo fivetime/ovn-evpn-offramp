@@ -53,7 +53,7 @@ GUARD_GAP = 180
 
 # In the order of adding; deletes go the other way round. These are also the
 # names of the attributes of State and Desired.
-_KINDS = ('addresses', 'routes', 'networks')
+_KINDS = ('addresses', 'routes', 'announcements')
 
 _BACKEND_ERRORS = (kernel_module.KernelError, frr_module.FrrError)
 
@@ -71,7 +71,7 @@ class Report:
     """What one run saw and did.
 
     Every list holds sorted, human-readable strings. ``desired`` and
-    ``actual`` map 'addresses', 'routes' and 'networks' to such lists;
+    ``actual`` map 'addresses', 'routes' and 'announcements' to such lists;
     ``actual`` is what was there before the run changed anything, without the
     parts that were not or could not be listed. ``contested`` has the routes
     of the agent that only stay because several routers claim the destination.
@@ -98,7 +98,7 @@ class Report:
 
 
 def _text(obj):
-    """Name an object in a report: a network is a plain prefix."""
+    """Name an object in a report: an announcement is a plain prefix."""
     return obj if isinstance(obj, str) else repr(obj)
 
 
@@ -107,23 +107,23 @@ def _texts(objects):
 
 
 def _scope(obj):
-    """Return the device of an object, None for a network."""
+    """Return the device of an object, None for an announcement."""
     return getattr(obj, 'device', None)
 
 
-def _covered(prefix, networks):
-    """Whether one of the networks equals or contains the prefix."""
+def _covered(prefix, announcements):
+    """Whether one of the announcements equals or contains the prefix."""
     inner = ipaddress.ip_network(prefix)
     return any(inner.version == outer.version and inner.subnet_of(outer)
-               for outer in map(ipaddress.ip_network, networks))
+               for outer in map(ipaddress.ip_network, announcements))
 
 
 class _Actual:
     """What is installed, for the parts that could be listed.
 
     A part is a kind of object together with a device, or with None for the
-    networks. An object of a part that is not listed may or may not exist, so
-    it must be neither added nor deleted.
+    announcements. An object of a part that is not listed may or may not
+    exist, so it must be neither added nor deleted.
     """
 
     def __init__(self):
@@ -172,7 +172,7 @@ class Reconciler:
         self._clock_offset = None
         self._list = {'addresses': kernel.addresses,
                       'routes': kernel.routes,
-                      'networks': lambda _: frr.networks()}
+                      'announcements': lambda _: frr.networks()}
         # Per value of frr_only, as such a run does not see everything.
         self._logged = {False: {}, True: {}}
 
@@ -193,7 +193,8 @@ class Reconciler:
                           nothing is deleted otherwise.
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
-        :param frr_only: leave the kernel alone, only look at the networks.
+        :param frr_only: leave the kernel alone, only look at the
+                         announcements in FRR.
         :param guard_gap: seconds without an evaluation of the delete guards
                           after which their timers start over; must be longer
                           than the interval between runs.
@@ -278,7 +279,8 @@ class Reconciler:
             for kind, objects in listed.items():
                 actual.set_part(kind, device, objects)
         try:
-            actual.set_part('networks', None, self._list['networks'](None))
+            actual.set_part('announcements', None,
+                            self._list['announcements'](None))
         except frr_module.FrrError as e:
             report.errors.append('frr: %s' % e)
         return actual
@@ -288,9 +290,11 @@ class Reconciler:
         source = self.state if desired is None else desired
         wanted = {kind: set(getattr(source, kind)) for kind in _KINDS}
         # What somebody else announces already need not be announced.
-        foreign = (actual.objects('networks') or set()) - self.state.networks
-        wanted['networks'] = {network for network in wanted['networks']
-                              if not _covered(network, foreign)}
+        foreign = ((actual.objects('announcements') or set()) -
+                   self.state.announcements)
+        wanted['announcements'] = {
+            prefix for prefix in wanted['announcements']
+            if not _covered(prefix, foreign)}
         return wanted
 
     def _contested(self, desired):
@@ -313,14 +317,14 @@ class Reconciler:
 
     @staticmethod
     def _report_unannounced(desired, actual, report):
-        networks = actual.objects('networks')
-        if networks is None:
+        announcements = actual.objects('announcements')
+        if announcements is None:
             return
         for route in desired.routes:
-            if not _covered(route.dst, networks):
-                report.problems.append('%s: no BGP network covers the '
-                                       'destination, so there is no way back '
-                                       'from outside' % _text(route))
+            if not _covered(route.dst, announcements):
+                report.problems.append('%s: no BGP announcement covers '
+                                       'the destination, so there is no way '
+                                       'back from outside' % _text(route))
 
     # Adding
 
@@ -385,8 +389,8 @@ class Reconciler:
         :returns: whether the object is there now.
         """
         try:
-            # FRR does not tell whether the network was there.
-            created = add(obj) or kind == 'networks'
+            # FRR does not tell whether the prefix was announced already.
+            created = add(obj) or kind == 'announcements'
         except kernel_module.RouteExists as e:
             report.conflicts.append('%s: %s' % (_text(obj), e))
             return False
@@ -449,7 +453,7 @@ class Reconciler:
 
         delete = {'addresses': self.kernel.del_address,
                   'routes': self.kernel.del_route,
-                  'networks': self.frr.del_network}
+                  'announcements': self.frr.del_network}
         deleted = []
         for kind, obj in due:
             if not actual.listed(kind, obj):
@@ -480,7 +484,7 @@ class Reconciler:
         the same device. None if there is no such object, and also if it is
         the unwanted object itself that is in its way.
         """
-        if kind == 'networks':
+        if kind == 'announcements':
             return None
         for new in wanted[kind] - {obj}:
             if actual.has(kind, new):
@@ -509,8 +513,8 @@ class Reconciler:
 
         The timers do not depend on what this run can list or delete: with
         frr_only the result has kernel objects too, and if FRR failed it has
-        networks, so that the bulk guard sees them. Without the networks of
-        FRR, a network is unwanted only if it is not desired.
+        announcements, so that the bulk guard sees them. Without those of FRR,
+        an announcement is unwanted only if it is not desired.
         """
         timers = self.state.missing_since
         for key in set(timers) - {repr(obj) for _, obj in unwanted}:
@@ -583,7 +587,7 @@ class Reconciler:
             else:
                 self._owned(kind).discard(obj)
                 report.deleted.append(_text(obj))
-                kernel_changed |= kind != 'networks'
+                kernel_changed |= kind != 'announcements'
         return kernel_changed
 
     def _forget_stale_timers(self):

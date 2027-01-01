@@ -19,8 +19,8 @@ mode = observe
 # cause one within about a second in any case.
 reconcile_interval = 60
 
-# Seconds between two checks of the BGP networks in FRR, which forgets what
-# the agent added when it is restarted.
+# Seconds between two checks of the BGP announcements in FRR, which forgets
+# what the agent added when it is restarted.
 frr_reconcile_interval = 15
 
 # Seconds an object of the agent must stay unwanted before it is removed.
@@ -84,6 +84,6 @@ allowed_pool_prefixes = 198.51.100.0/24, 203.0.113.0/24, 2001:db8:1::/48
 static_gateway_addresses = 203.0.113.1/24:br-ext
 
 # Networks never to be touched. This must list the management and underlay
-# ranges of the gateway itself: any address, route or BGP network that
-# overlaps them is rejected.
+# ranges of the gateway itself: any address, route or BGP announcement
+# that overlaps them is rejected.
 protected_prefixes = 192.0.2.0/24, 2001:db8:ffff::/48

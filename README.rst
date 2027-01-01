@@ -82,7 +82,7 @@ Some deletes are delayed or not done at all:
 
 * The gateway address of a pool is only removed after ``removal_hold_time``
   plus ten minutes. The same holds if everything the agent owns of a kind
-  (addresses, routes or networks), or a large part of all it owns, is to go at
+  (addresses, routes or announcements), or a large part of all it owns, is to go at
   once: that looks more like bad data than like a change. Every object in the
   batch, which is all that is due at the time, must have been unwanted for the
   hold time plus ten minutes, so one that joins later makes all of them wait

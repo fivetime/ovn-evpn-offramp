@@ -75,7 +75,7 @@ class TestComputeDesired(unittest.TestCase):
         d = compute()
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual({R1, R2}, d.routes)
-        self.assertEqual({N4, N4B, N6}, d.networks)
+        self.assertEqual({N4, N4B, N6}, d.announcements)
         self.assertEqual((), d.problems)
 
     def test_ipv4_tenant_subnets_never_routed(self):
@@ -165,14 +165,14 @@ class TestComputeDesired(unittest.TestCase):
         conf = settings(allowed_pool_prefixes=networks(N4, N6))
         d = compute(conf=conf)
         self.assertEqual({A4, A6}, d.addresses)
-        self.assertEqual({N4, N6}, d.networks)
+        self.assertEqual({N4, N6}, d.announcements)
         self.assertEqual(1, len(d.problems))
         self.assertIn(N4B, d.problems[0])
 
         # IPv4 ranges only: the IPv6 pool is outside them as well.
         d = compute(conf=settings(allowed_pool_prefixes=networks(N4)))
         self.assertEqual({A4}, d.addresses)
-        self.assertEqual({N4}, d.networks)
+        self.assertEqual({N4}, d.announcements)
         # Its next hops cannot be reached, so there are no routes either.
         self.assertEqual(frozenset(), d.routes)
         for route in (R1, R2):
@@ -202,7 +202,7 @@ class TestComputeDesired(unittest.TestCase):
         snap = edit_nexthops(snap, 'r7', '203.0.113.1', '10.1.0.1')
         d = compute(snap)
         self.assertEqual({A4, A6}, d.addresses)
-        self.assertEqual({N4, N6}, d.networks)
+        self.assertEqual({N4, N6}, d.announcements)
         self.assertEqual(1, len(d.problems))
         self.assertIn('10.1.0.0/16', d.problems[0])
         self.assertIn('protected', d.problems[0])
@@ -214,7 +214,7 @@ class TestComputeDesired(unittest.TestCase):
                 s for s in router.static_routes if s.nexthop != V6GW))
         d = compute(snap)
         self.assertEqual({A4, A4B}, d.addresses)
-        self.assertEqual({N4, N4B}, d.networks)
+        self.assertEqual({N4, N4B}, d.announcements)
 
         # A route that is not the external gateway does not count.
         snap = edit_router(nb_fixture.real_shape(), 'r7', static_routes=(
@@ -225,14 +225,14 @@ class TestComputeDesired(unittest.TestCase):
         static = model.Address(DEVICE, '192.0.2.1/24')
         d = compute(conf=settings(static_gateway_addresses=(static,)))
         self.assertEqual({A4, A4B, A6, static}, d.addresses)
-        self.assertEqual({N4, N4B, N6, '192.0.2.0/24'}, d.networks)
+        self.assertEqual({N4, N4B, N6, '192.0.2.0/24'}, d.announcements)
         self.assertEqual((), d.problems)
 
     def test_static_gateway_address_conflicting_with_nb_drops_pool(self):
         static = model.Address(DEVICE, '203.0.113.9/24')
         d = compute(conf=settings(static_gateway_addresses=(static,)))
         self.assertEqual({A4, A6}, d.addresses)
-        self.assertEqual({N4, N6}, d.networks)
+        self.assertEqual({N4, N6}, d.announcements)
         self.assertEqual(1, len(d.problems))
         self.assertIn(N4B, d.problems[0])
 
@@ -241,7 +241,7 @@ class TestComputeDesired(unittest.TestCase):
                              '2001:db8:ef28:2a00:2:1:0:2')
         d = compute(snap)
         self.assertEqual({A4, A4B}, d.addresses)
-        self.assertEqual({N4, N4B}, d.networks)
+        self.assertEqual({N4, N4B}, d.announcements)
         self.assertEqual(frozenset(), d.routes)
         # The pool itself and the two routes through it.
         self.assertEqual(3, len(d.problems))
@@ -257,7 +257,7 @@ class TestComputeDesired(unittest.TestCase):
         d = compute(snap)
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual({R2}, d.routes)
-        self.assertEqual({N4, N4B, N6}, d.networks)
+        self.assertEqual({N4, N4B, N6}, d.announcements)
         for bad in ('garbage', 'discard', '172.16.5.1/99',
                     'lrp-r3-ext: no networks'):
             self.assertTrue(any(bad in p for p in d.problems), bad)
@@ -290,7 +290,7 @@ class TestComputeDesired(unittest.TestCase):
         d = compute(snap, conf)
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual({R1, R2}, d.routes)
-        self.assertEqual({N4, N4B, N6}, d.networks)
+        self.assertEqual({N4, N4B, N6}, d.announcements)
         self.assertEqual((), d.problems)
 
     def test_next_hop_is_smallest_usable_external_address(self):

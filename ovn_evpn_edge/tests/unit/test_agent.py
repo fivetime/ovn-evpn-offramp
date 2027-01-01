@@ -169,7 +169,7 @@ class AgentTestCase(unittest.TestCase):
     def _assert_complete(self):
         self.assertEqual(D.addresses, self.k.all_addresses)
         self.assertEqual(D.routes, self.k.all_routes)
-        self.assertEqual(D.networks, self.f.all_networks)
+        self.assertEqual(D.announcements, self.f.all_networks)
 
     def _start(self, a):
         """Run the loop in a thread that ends with the test."""
@@ -225,10 +225,10 @@ class TestReconcileOnce(AgentTestCase):
         self.f.all_networks.clear()
         a.reconcile_once(frr_only=True)
         self.assertEqual([], self.k.writes)
-        self.assertEqual(D.networks, self.f.all_networks)
+        self.assertEqual(D.announcements, self.f.all_networks)
 
     def test_frr_only_uses_the_nb_data_of_the_last_full_run(self):
-        # A new pool: its address must come before its network.
+        # A new pool: its address must come before its announcement.
         a = self._converged()
         first, *others = self.nb.snap.routers
         port = model.RouterPort('lrp-pool', ('192.0.2.5/24',))

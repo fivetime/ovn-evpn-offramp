@@ -90,16 +90,16 @@ class Snapshot:
 class Desired:
     """What the gateway should have.
 
-    ``networks`` are the address pools to announce over BGP; ``problems``
-    describes what was left out because it is wrong or unsafe. ``contested``
-    holds the routes that would be in ``routes`` if no other router claimed
-    an overlapping network: they are not to be added, but a claim of somebody
-    else is no reason to remove one either.
+    ``announcements`` are the prefixes of the address pools to announce over
+    BGP; ``problems`` describes what was left out because it is wrong or
+    unsafe. ``contested`` holds the routes that would be in ``routes`` if no
+    other router claimed an overlapping network: they are not to be added,
+    but a claim of somebody else is no reason to remove one either.
     """
 
     addresses: frozenset[Address]
     routes: frozenset[Route]
-    networks: frozenset[str]
+    announcements: frozenset[str]
     problems: tuple[str, ...]
     contested: frozenset[Route] = frozenset()
 
@@ -150,8 +150,8 @@ def _overlapping(network, prefixes):
 def _accept_pools(gateways, settings, problems):
     """Turn the gateways seen per (device, pool) into addresses.
 
-    :returns: the addresses, the pools they belong to, and the (device, pool)
-              pairs that were rejected.
+    :returns: the addresses, the prefixes of their pools, and the
+              (device, pool) pairs that were rejected.
     """
     addresses = set()
     pools = set()
@@ -281,8 +281,8 @@ def compute_desired(snap, settings):
         pools.add(iface.network)
         gateways[static.device, iface.network].add(iface.ip)
 
-    addresses, announced, rejected = _accept_pools(gateways, settings,
-                                                   problems)
+    addresses, announcements, rejected = _accept_pools(gateways, settings,
+                                                       problems)
     # Also the pools without a gateway, which are not looked at there.
     rejected.update((device, pool) for _, device, pool in next_hops.values()
                     if settings.allowed_pool_prefixes and
@@ -293,5 +293,5 @@ def compute_desired(snap, settings):
     contested_routes = _build_routes(contested, next_hops, rejected,
                                      problems)
 
-    return Desired(frozenset(addresses), routes, frozenset(announced),
+    return Desired(frozenset(addresses), routes, frozenset(announcements),
                    tuple(sorted(problems)), contested_routes)
