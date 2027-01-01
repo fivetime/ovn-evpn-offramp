@@ -120,6 +120,10 @@ wrong, none of it is: the log has an error, ``reload rejected, previous
 configuration stays in effect``, and the reason. ``systemctl reload`` returns 0
 all the same, as it only sends a signal. Look at the log, and at ``mode`` in
 the ``status``. Options that the sample marks as such need a restart instead.
+If a file changes between the check and the apply of a reload, or a logging
+option of the new file cannot be applied, the ``changed from`` lines in the log
+may name values that are not in effect: the values in effect are the ones of
+the last reload that was not rejected.
 
 Stopping, restarting, upgrading or reloading the agent never changes the kernel
 or FRR by itself. If it is stopped while it is making changes, it finishes the

@@ -21,6 +21,8 @@ import time
 import unittest
 from unittest import mock
 
+from oslo_config.sources import _uri
+
 from ovn_evpn_offramp import agent
 from ovn_evpn_offramp.backends import base
 from ovn_evpn_offramp.cmd import main
@@ -509,6 +511,46 @@ class TestReload(AgentTestCase):
         self.assertEqual(1, len(logs.output), logs.output)
         self.assertIn('bulk_removal_hold_time changed from [600] to [20]',
                       logs.output[0])
+
+    def test_reload_keeps_values_from_the_environment(self):
+        values = {'OS_DEFAULT__REMOVAL_HOLD_TIME': '300',
+                  'OS_OFFRAMP__PUBLIC_IPV6_PREFIXES': NEW_TENANT}
+        with mock.patch.dict(os.environ, values):
+            a = self._agent(public_ipv6_prefixes=None)
+            before = a.options
+            self.assertEqual(300, before.hold_time)
+            self.assertEqual([NEW_TENANT], list(map(
+                str, before.settings.public_ipv6_prefixes)))
+            with self.assertLogs('ovn_evpn_offramp.agent', 'INFO') as logs:
+                a.reload()
+        self.assertIn('configuration reloaded', logs.output[0])
+        self.assertEqual(before, a.options)
+
+    def test_reload_keeps_values_from_a_config_source(self):
+        remote = ('[DEFAULT]\nremoval_hold_time = 300\n'
+                  '[offramp]\npublic_ipv6_prefixes = %s\n' % NEW_TENANT)
+        self._configure(public_ipv6_prefixes=None)
+        with open(self.path) as f:
+            text = f.read()
+        with open(self.path, 'w') as f:
+            f.write(text.replace(
+                '[DEFAULT]', '[DEFAULT]\nconfig_source = remote') +
+                '\n[remote]\ndriver = remote_file\n'
+                'uri = http://192.0.2.1/offramp.conf\n')
+        # Nothing is fetched from the network.
+        with mock.patch.object(_uri.URIConfigurationSource, '_fetch_uri',
+                               return_value=remote):
+            conf = test_config.make_conf(['--config-file', self.path])
+            a = agent.Agent(conf, nb=self.nb,
+                            backends=fakes.mapping(self.k, self.f))
+            before = a.options
+            self.assertEqual(300, before.hold_time)
+            self.assertEqual([NEW_TENANT], list(map(
+                str, before.settings.public_ipv6_prefixes)))
+            with self.assertLogs('ovn_evpn_offramp.agent', 'INFO') as logs:
+                a.reload()
+        self.assertIn('configuration reloaded', logs.output[0])
+        self.assertEqual(before, a.options)
 
     def test_reload_checks_the_options_of_the_log(self):
         a = self._agent()
