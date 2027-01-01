@@ -23,7 +23,7 @@ from ovn_evpn_offramp.backends import base
 
 TIMEOUT = 10
 # of vtysh output quoted in an exception
-MAX_DETAIL = 300
+MAX_DETAIL = 2000
 
 _SHOW = 'show running-config'
 _UNICAST = ('address-family ipv4 unicast', 'address-family ipv6 unicast')
@@ -88,9 +88,13 @@ def parse_networks(running_config, bgp_as):
 
 
 def _quote(text):
-    """Return the lines of vtysh output for an exception, in one line."""
-    lines = (line.strip() for line in text.splitlines())
-    return '; '.join(line for line in lines if line)[:MAX_DETAIL]
+    """Return the lines of vtysh output for an exception, in one line.
+
+    The error lines go first, as the end may be cut off.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines.sort(key=lambda line: not line.startswith('%'))
+    return '; '.join(lines)[:MAX_DETAIL]
 
 
 def _run(argv):

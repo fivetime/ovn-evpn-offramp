@@ -187,7 +187,20 @@ class FrrTestCase(unittest.TestCase):
         failure.output *= 100
         with self.assertRaises(frr.FrrError) as error:
             f.add_network('192.0.2.0/24')
-        self.assertLess(len(str(error.exception)), 500)
+        self.assertLess(len(str(error.exception)), 2300)
+
+    def test_error_lines_are_quoted_first(self):
+        text = 'noise\n' * 1000 + '% first\nmore\n % second\n'
+        self.output = text
+        failure = subprocess.CalledProcessError(1, ['vtysh'], output=text,
+                                                stderr='lost\n')
+        for f, rest in ((self.frr, 'noise'),
+                        (frr.Frr(AS, run=mock.Mock(side_effect=failure)),
+                         'lost; noise')):
+            with self.assertRaises(frr.FrrError) as error:
+                f.add_network('192.0.2.0/24')
+            self.assertIn(': % first; % second; ' + rest,
+                          str(error.exception))
 
     def test_failure_text_is_truncated(self):
         failure = subprocess.CalledProcessError(
@@ -195,7 +208,7 @@ class FrrTestCase(unittest.TestCase):
         f = frr.Frr(AS, run=mock.Mock(side_effect=failure))
         with self.assertRaises(frr.FrrError) as error:
             f.networks()
-        self.assertLess(len(str(error.exception)), 500)
+        self.assertLess(len(str(error.exception)), 2200)
 
     def test_add_network_v4_command(self):
         self.frr.add_network('192.0.2.0/24')
@@ -227,7 +240,7 @@ class FrrTestCase(unittest.TestCase):
             error = self.assertRaises(frr.FrrError)
             with error:
                 change('192.0.2.0/24')
-            self.assertIn('something; % Unknown command: network',
+            self.assertIn('% Unknown command: network; something',
                           str(error.exception))
 
     def _rejecting(self, listing):
