@@ -28,10 +28,16 @@ class _MemoryBackend(base.Backend):
         replace=frozenset({'routes'}),
         scoped=frozenset({'addresses', 'routes'}))
 
-    def __init__(self, target=None):
+    devices = frozenset({'br-a'})
+
+    def __init__(self, target=None, created=None):
         self.target = target or {kind: set() for kind in base.KINDS}
+        # (kind, object) of what was added through a backend.
+        self.created = set() if created is None else created
 
     def list(self, kind, scope):
+        if scope is not None and scope not in self.devices:
+            raise base.ScopeNotFound('no device %s' % scope)
         return {obj for obj in self.target[kind]
                 if scope is None or obj.device == scope}
 
@@ -42,10 +48,22 @@ class _MemoryBackend(base.Backend):
                                     for route in self.target[kind]):
             raise base.Conflict('another route to %s' % obj.dst)
         self.target[kind].add(obj)
+        self.created.add((kind, obj))
         return True
 
+    def replace(self, kind, obj):
+        if obj in self.target[kind]:
+            return False
+        for route in [r for r in self.target[kind] if r.dst == obj.dst]:
+            if (kind, route) not in self.created:
+                raise base.Conflict('the route to %s is not ours' % obj.dst)
+            self.remove(kind, route)
+        return self.add(kind, obj)
+
     def remove(self, kind, obj):
-        self.target[kind].discard(obj)
+        if (kind, obj) in self.created:
+            self.created.remove((kind, obj))
+            self.target[kind].remove(obj)
 
 
 class MemoryBackendContractTest(backend_contract.BackendContract,
@@ -68,7 +86,30 @@ class MemoryBackendContractTest(backend_contract.BackendContract,
         return self.backend
 
     def make_backend_again(self):
-        return _MemoryBackend(self.backend.target)
+        return _MemoryBackend(self.backend.target, self.backend.created)
+
+    def add_foreign(self, backend, kind, obj):
+        backend.target[kind].add(obj)
+
+
+class TestContractDefaultHooks(unittest.TestCase):
+
+    def test_default_hooks_skip(self):
+        # Defined here so that it is not collected on its own.
+        class DefaultHooks(backend_contract.BackendContract,
+                           unittest.TestCase):
+            samples = MemoryBackendContractTest.samples
+            conflicting = MemoryBackendContractTest.conflicting
+
+            def make_backend(self):
+                return _MemoryBackend()
+
+        result = unittest.TestResult()
+        unittest.defaultTestLoader.loadTestsFromTestCase(DefaultHooks).run(
+            result)
+        self.assertEqual([], result.failures + result.errors)
+        # One skip per kind for each of the two optional hooks.
+        self.assertEqual(2 * len(base.KINDS), len(result.skipped))
 
 
 class TestRegistry(unittest.TestCase):
