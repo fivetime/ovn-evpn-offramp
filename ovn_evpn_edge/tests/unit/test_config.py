@@ -169,6 +169,28 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
             self.assertIs(Other,
                           config.selected_backends(conf)['announcements'])
 
+    def test_selected_backends_need_to_list_per_device(self):
+        class Unscoped(base.Backend):
+            name = 'unscoped'
+            kinds = frozenset(base.KINDS)
+
+        with mock.patch.dict(backends._REGISTRY, {'unscoped': Unscoped}):
+            for option, kind in (('address_backend', 'addresses'),
+                                 ('route_backend', 'routes')):
+                with self.subTest(option=option):
+                    conf = make_conf_from_text(
+                        '[edge]\n%s = unscoped\n' % option)
+                    self.assertRaisesRegex(
+                        ValueError,
+                        r'^\[edge\] %s: the unscoped backend does not list '
+                        '%s per device$' % (option, kind),
+                        config.selected_backends, conf)
+            # There are no devices for announcements.
+            conf = make_conf_from_text(
+                '[edge]\nannouncement_backend = unscoped\n')
+            self.assertIs(Unscoped,
+                          config.selected_backends(conf)['announcements'])
+
     def test_selected_backends_rejects(self):
         for option, name, reason in (
                 ('address_backend', 'nosuch', 'unknown backend "nosuch"'),

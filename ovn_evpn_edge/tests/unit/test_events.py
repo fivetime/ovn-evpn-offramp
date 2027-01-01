@@ -11,6 +11,7 @@
 # limitations under the License.
 
 import threading
+import time
 import unittest
 
 from ovn_evpn_edge import events
@@ -125,10 +126,80 @@ class TestTable(PendingTestCase):
         thread = threading.Thread(target=request, daemon=True)
         with self.pending._lock:
             thread.start()
-            thread.join(0.2)
+            thread.join(2)
             self.assertFalse(thread.is_alive())
         self.assertTrue(self.pending.stopping)
         self.assertTrue(self.pending.take_reload())
+
+    def test_writers_record_before_they_wake(self):
+        p = self.pending
+        for name, args, recorded in (
+                ('nb_changed', (), lambda: p.nb_since is not None),
+                ('target_changed', ('t', {'routes'}),
+                 lambda: p.kinds_since('t') is not None),
+                ('request_reload', (), p.take_reload),
+                ('request_stop', (), lambda: p.stopping)):
+            with self.subTest(writer=name):
+                seen = []
+
+                def wake():
+                    # The reader must be able to look at once.
+                    self.assertFalse(p._lock.locked())
+                    seen.append(recorded())
+                p._wake = wake
+                self.assertFalse(recorded())
+                getattr(p, name)(*args)
+                self.assertEqual([True], seen)
+
+    def test_reload_requested_while_taking_is_not_lost(self):
+        class Interrupted(events.Pending):
+            """A signal comes just after the flag is read."""
+
+            signals = 0
+
+            @property
+            def _reload_requested(self):
+                value = self._flag
+                if self.signals:
+                    self.signals -= 1
+                    self.request_reload()
+                return value
+
+            @_reload_requested.setter
+            def _reload_requested(self, value):
+                self._flag = value
+
+        pending = Interrupted()
+        pending.signals = 1
+        self.assertFalse(pending.take_reload())
+        self.assertTrue(pending.take_reload())
+        self.assertFalse(pending.take_reload())
+        # The caller reads the configuration after this, so that one reload
+        # serves both requests.
+        pending.request_reload()
+        pending.signals = 1
+        self.assertTrue(pending.take_reload())
+
+    def test_concurrent_changes_lose_no_kind(self):
+        class SlowDict(dict):
+            """Lets the other threads run between a read and a write."""
+
+            def get(self, *args):
+                value = super().get(*args)
+                time.sleep(0.01)
+                return value
+
+        self.pending._targets = SlowDict()
+        kinds = {'kind%d' % i for i in range(8)}
+        threads = [threading.Thread(target=self.pending.target_changed,
+                                    args=('t', {kind}), daemon=True)
+                   for kind in kinds]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(kinds, self.pending.take_kinds('t'))
 
 
 class TestWait(PendingTestCase):
@@ -140,39 +211,44 @@ class TestWait(PendingTestCase):
         ('request_stop', ()),
     )
 
-    def _returns(self, timeout):
-        """Whether wait(timeout) returns soon."""
+    def _start_wait(self, timeout):
         thread = threading.Thread(target=self.pending.wait, args=(timeout,),
                                   daemon=True)
         thread.start()
+        return thread
+
+    def _assert_returns(self, timeout):
+        thread = self._start_wait(timeout)
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def _assert_waits(self, timeout):
+        thread = self._start_wait(timeout)
         thread.join(0.05)
-        returned = not thread.is_alive()
-        if not returned:
-            self.pending.nb_changed()
-            thread.join(1)
-        return returned
+        self.assertTrue(thread.is_alive())
+        self.pending.nb_changed()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
 
     def test_times_out(self):
-        self.assertFalse(self._returns(10))
-        self.assertTrue(self._returns(0.01))
+        self._assert_waits(10)
+        self._assert_returns(0.01)
 
     def test_returns_at_once_without_time_left(self):
-        self.assertTrue(self._returns(0))
-        self.assertTrue(self._returns(-1))
+        self._assert_returns(0)
+        self._assert_returns(-1)
 
     def test_writer_in_another_thread_ends_the_wait(self):
         for name, args in self.WRITERS:
             for timeout in (10, None):
                 with self.subTest(writer=name, timeout=timeout):
-                    waiter = threading.Thread(target=self.pending.wait,
-                                              args=(timeout,), daemon=True)
-                    waiter.start()
+                    waiter = self._start_wait(timeout)
                     waiter.join(0.01)
                     self.assertTrue(waiter.is_alive())
 
                     getattr(self.pending, name)(*args)
 
-                    waiter.join(0.2)
+                    waiter.join(2)
                     self.assertFalse(waiter.is_alive())
 
     def test_writer_between_waits_ends_the_next_one_only(self):
@@ -181,8 +257,8 @@ class TestWait(PendingTestCase):
                 getattr(self.pending, name)(*args)
                 getattr(self.pending, name)(*args)
 
-                self.assertTrue(self._returns(10))
-                self.assertFalse(self._returns(10))
+                self._assert_returns(10)
+                self._assert_waits(10)
 
     def test_wakeups_do_not_pile_up(self):
         for _ in range(1000):

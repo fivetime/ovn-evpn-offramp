@@ -37,7 +37,8 @@ class Target:
     # them and has completed, otherwise None.
     snapshot: model.Snapshot | None = None
     snapshot_sync_id: object = None
-    # Monotonic times of the last full run and of the last run of any kind.
+    # When the last full run and the last run that looked at the announcements
+    # ended, by the clock of the loop.
     last_full: float = -math.inf
     last_announcements: float = -math.inf
 

@@ -216,8 +216,9 @@ def _parse_static_gateway_addresses(values):
 def selected_backends(conf):
     """Return the configured backend class for each kind of object.
 
-    :raises ValueError: naming the option whose backend is not registered or
-                        does not serve the kind.
+    :raises ValueError: naming the option whose backend is not registered,
+                        does not serve the kind, or does not list a kind that
+                        is managed per device like that.
     """
     selected = {}
     for kind in base.KINDS:
@@ -229,6 +230,10 @@ def selected_backends(conf):
         if kind not in cls.kinds:
             raise ValueError('[edge] %s: the %s backend has no %s'
                              % (option, cls.name, kind))
+        if (kind in base.DEVICE_KINDS and
+                kind not in cls.capabilities.scoped):
+            raise ValueError('[edge] %s: the %s backend does not list %s per '
+                             'device' % (option, cls.name, kind))
         selected[kind] = cls
     return selected
 

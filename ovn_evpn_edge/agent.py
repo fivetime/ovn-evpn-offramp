@@ -11,6 +11,10 @@
 # limitations under the License.
 """The agent: decides when to reconcile, and with which configuration.
 
+A single thread does all the work. Events only tell it which kinds of objects
+of which target to look at again; if one is lost, the periodic runs make up
+for it.
+
 Starting, stopping and reloading change nothing by themselves. Only the
 reconciler makes the backends change anything, for a difference it has found.
 """
@@ -18,11 +22,11 @@ reconciler makes the backends change anything, for a difference it has found.
 import dataclasses
 import logging
 import math
-import queue
 import threading
 import time
 
 from ovn_evpn_edge import config
+from ovn_evpn_edge import events
 from ovn_evpn_edge import model
 from ovn_evpn_edge import nb as nb_module
 from ovn_evpn_edge import reconciler
@@ -30,11 +34,17 @@ from ovn_evpn_edge import target as target_module
 
 LOG = logging.getLogger(__name__)
 
-# Seconds to wait after a change in the OVN NB database for more of them.
+# Seconds to wait after the first event for more of them.
 DEBOUNCE = 1.0
+# The longest single wait in seconds. A signal that arrives just as the main
+# thread starts to wait does not end the wait.
+MAX_WAIT = 1.0
+
+_ANNOUNCEMENTS = frozenset({'announcements'})
 
 
-def _devices(settings):
+def configured_devices(settings):
+    """Return the names of the devices the agent may touch."""
     return (set(settings.external_network_devices.values()) |
             {address.device for address in settings.static_gateway_addresses})
 
@@ -63,11 +73,6 @@ class Options:
                    settings=config.load_settings(conf))
 
     @property
-    def devices(self):
-        """The names of the devices the agent may touch."""
-        return _devices(self.settings)
-
-    @property
     def guard_gap(self):
         """See Reconciler.run(): long enough for a few missed runs."""
         return max(reconciler.GUARD_GAP,
@@ -76,7 +81,7 @@ class Options:
 
 
 class Agent:
-    """Reconciles on changes in the OVN NB database and periodically.
+    """Reconciles on events and periodically.
 
     ``targets`` has the one gateway, named "default". It has one State and one
     Reconciler for the life of the agent: they know what was added even if it
@@ -86,12 +91,20 @@ class Agent:
                see target.build(); the configured ones by default.
     :param now: the wall clock and :param monotonic: the monotonic clock of
                 the reconciler.
+    :param loop_clock: the monotonic clock that decides when to reconcile.
     """
 
     def __init__(self, conf, nb=None, backends=None, now=time.time,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, loop_clock=time.monotonic):
         self.conf = conf
         self.options = Options.load(conf)
+        # What the loop has been asked to do.
+        self.pending = events.Pending(monotonic=loop_clock)
+        self._loop_clock = loop_clock
+        # When the loop last finished looking at the NB data because of a
+        # change, and a run for pending kinds.
+        self._nb_checked = -math.inf
+        self._kinds_checked = -math.inf
         self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
         self.targets = [target_module.build(
             'default', conf, self.options.settings, conf.state_file,
@@ -99,39 +112,28 @@ class Agent:
         # Held during a reconciliation.
         self._lock = threading.Lock()
 
-        # Requests to the loop. Each is a flag that is set first, and then an
-        # item in the queue to wake the loop up. A signal handler may
-        # interrupt the very thread that waits: that can deadlock with a
-        # threading.Event, but SimpleQueue.put() is reentrant.
-        self._stopping = False
-        self._reload_requested = False
-        self._changed = False
-        self._wakeups = queue.SimpleQueue()
-
-        # Monotonic time for the loop.
-        self._change_due = math.inf
-
-    # Requests, from any thread or signal handler
+    # Requests, from any thread; the last two also from a signal handler
 
     def notify(self):
         """Tell the loop that the OVN NB database has changed."""
-        self._changed = True
-        self._wakeups.put(None)
+        self.pending.nb_changed()
+
+    def target_changed(self, target_name, kinds):
+        """Tell the loop that objects of these kinds may have changed."""
+        self.pending.target_changed(target_name, kinds)
 
     def request_reload(self):
         """Tell the loop to call reload()."""
-        self._reload_requested = True
-        self._wakeups.put(None)
+        self.pending.request_reload()
 
     def stop(self):
         """Make run() return, leaving everything configured as it is."""
-        self._stopping = True
-        self._wakeups.put(None)
+        self.pending.request_stop()
 
     # Work
 
-    def reconcile_once(self, kinds=None):
-        """Reconcile now and return the Report.
+    def reconcile_once(self, kinds=None, target=None):
+        """Reconcile a target, by default the first, and return the Report.
 
         With kinds, see Reconciler.run(), this is a partial run: it uses the
         NB data of the last full run. The prefix of a new pool is thus never
@@ -140,7 +142,7 @@ class Agent:
         """
         with self._lock:
             options = self.options
-            target = self.targets[0]
+            target = self.targets[0] if target is None else target
             sync_id = target.snapshot_sync_id
             if kinds is None:
                 target.snapshot_sync_id = None
@@ -151,7 +153,7 @@ class Agent:
                 desired = model.compute_desired(target.snapshot,
                                                 target.settings)
             report = target.reconciler.run(
-                desired, devices=_devices(target.settings),
+                desired, devices=configured_devices(target.settings),
                 nb_synced=nb_synced, enforce=options.enforce,
                 hold_time=options.hold_time, kinds=kinds,
                 guard_gap=options.guard_gap)
@@ -176,20 +178,21 @@ class Agent:
             return None
         return sync_id
 
-    def _is_reconciled(self):
-        """Whether the last full run has used what is in the database now."""
+    def _is_reconciled(self, target):
+        """Whether its last full run has used what is in the database now."""
         with self._lock:
-            target = self.targets[0]
             sync_id = target.snapshot_sync_id
-            if sync_id is None or sync_id != self.nb.sync_id():
-                return False
             try:
-                return self.nb.snapshot() == target.snapshot
-            except RuntimeError:
+                return (sync_id is not None and
+                        sync_id == self.nb.sync_id() and
+                        self.nb.snapshot() == target.snapshot)
+            except Exception as e:
+                # The full run that follows copes with it or logs it.
+                LOG.debug('cannot compare the OVN NB data: %s', e)
                 return False
 
     def reload(self):
-        """Read the configuration files again and reconcile.
+        """Read the configuration files again and reconcile every target.
 
         If anything in them is wrong, all options keep their values.
         """
@@ -208,69 +211,104 @@ class Agent:
                 target.settings = options.settings
         LOG.info('configuration reloaded, mode %s',
                  'enforce' if options.enforce else 'observe')
-        self._try_reconcile()
+        for target in self.targets:
+            self._try_reconcile(target)
 
-    def _try_reconcile(self, kinds=None, only_if_changed=False):
-        """Reconcile unless stopping; log what goes wrong.
-
-        :param only_if_changed: do nothing if the last full run has already
-                                seen the same NB data.
-        """
-        if self._stopping:
+    def _try_reconcile(self, target, kinds=None):
+        """Reconcile unless stopping; log what goes wrong."""
+        if self.pending.stopping:
             return
-        if kinds is None:
-            # Before the snapshot is taken: a later change is a new one.
-            self._changed = False
-            self._change_due = math.inf
+        # Before anything is looked at: a later event asks for another run.
+        self.pending.take_kinds(target.name, kinds)
         try:
-            if only_if_changed and self._is_reconciled():
-                return
-            self.reconcile_once(kinds)
+            self.reconcile_once(kinds, target)
         except Exception:
             LOG.exception('reconciliation failed, trying again later')
-        target = self.targets[0]
-        target.last_announcements = time.monotonic()
+        finished = self._loop_clock()
         if kinds is None:
-            target.last_full = target.last_announcements
+            target.last_full = finished
+        if kinds is None or 'announcements' in kinds:
+            target.last_announcements = finished
 
     def run(self):
         """Work until stop() is called. Can be called once."""
         self.nb.start()
         try:
-            while not self._stopping:
+            while not self.pending.stopping:
                 self._step()
         finally:
             LOG.info('stopping, addresses, routes and BGP announcements stay')
             self.nb.stop()
 
     def _step(self):
-        """Do what is due, or wait until something is."""
-        if self._reload_requested:
-            self._reload_requested = False
+        """Do the first thing that is due, or wait until something may be.
+
+        An announcement run that is due lets a check of the NB data and a run
+        for pending kinds go first, but each only once: if they take longer
+        than DEBOUNCE, the next one may be due as soon as they are finished.
+        Only runs that look at the announcements evaluate the delete guards,
+        so events must not put them off.
+        """
+        if self.pending.take_reload():
             self.reload()
             return
-        now = time.monotonic()
-        if self._changed and self._change_due == math.inf:
-            self._change_due = now + DEBOUNCE
-        target = self.targets[0]
-        full_due = target.last_full + self.options.reconcile_interval
-        announcements_due = (target.last_announcements +
-                             self.options.announcement_reconcile_interval)
-        if now >= full_due:
-            self._try_reconcile()
-        elif now >= self._change_due:
-            self._try_reconcile(only_if_changed=True)
-        elif now >= announcements_due:
-            self._try_reconcile(kinds=frozenset({'announcements'}))
-        else:
-            self._wait(min(full_due, self._change_due,
-                           announcements_due) - now)
+        now = self._loop_clock()
 
-    def _wait(self, timeout):
-        try:
-            self._wakeups.get(timeout=timeout)
-            # The flags are set by now for all of these.
-            while True:
-                self._wakeups.get_nowait()
-        except queue.Empty:
-            pass
+        full_due, target = self._first_due(self._full_due)
+        if now >= full_due:
+            self._try_reconcile(target)
+            return
+
+        announcements_due, announcements_target = self._first_due(
+            self._announcements_due)
+        overdue_since = (announcements_due if now >= announcements_due
+                         else math.inf)
+
+        nb_due = self._nb_due()
+        if now >= nb_due and self._nb_checked < overdue_since:
+            self._check_nb()
+            self._nb_checked = self._loop_clock()
+            return
+
+        kinds_due, target = self._first_due(self._kinds_due)
+        if now >= kinds_due and self._kinds_checked < overdue_since:
+            self._try_reconcile(target, self.pending.take_kinds(target.name))
+            self._kinds_checked = self._loop_clock()
+            return
+
+        if now >= announcements_due:
+            self._try_reconcile(announcements_target, _ANNOUNCEMENTS)
+            return
+
+        self.pending.wait(min(
+            MAX_WAIT,
+            min(full_due, nb_due, kinds_due, announcements_due) - now))
+
+    def _check_nb(self):
+        """Reconcile the targets that have not seen the current NB data."""
+        self.pending.take_nb()
+        for target in self.targets:
+            if not self._is_reconciled(target):
+                self._try_reconcile(target)
+
+    # When something is due, in the time of the loop clock
+
+    def _first_due(self, due):
+        """Return the earliest due time of the targets, and its target."""
+        target = min(self.targets, key=due)
+        return due(target), target
+
+    def _full_due(self, target):
+        return target.last_full + self.options.reconcile_interval
+
+    def _announcements_due(self, target):
+        return (target.last_announcements +
+                self.options.announcement_reconcile_interval)
+
+    def _nb_due(self):
+        since = self.pending.nb_since
+        return math.inf if since is None else since + DEBOUNCE
+
+    def _kinds_due(self, target):
+        pending = self.pending.kinds_since(target.name)
+        return math.inf if pending is None else pending[1] + DEBOUNCE

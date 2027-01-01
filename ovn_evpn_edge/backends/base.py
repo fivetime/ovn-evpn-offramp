@@ -30,6 +30,8 @@ import dataclasses
 
 # Additions go in this order, deletions in the reverse order.
 KINDS = ('addresses', 'routes', 'announcements')
+# The kinds the agent manages device by device.
+DEVICE_KINDS = ('addresses', 'routes')
 
 
 class BackendError(Exception):

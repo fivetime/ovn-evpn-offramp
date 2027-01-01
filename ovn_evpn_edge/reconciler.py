@@ -184,7 +184,7 @@ class Reconciler:
             if kind not in backends[kind].kinds:
                 raise ValueError('the %s backend has no %s'
                                  % (backends[kind].name, kind))
-        for kind in ('addresses', 'routes'):
+        for kind in base.DEVICE_KINDS:
             if kind not in backends[kind].capabilities.scoped:
                 raise ValueError('the %s backend does not list %s per device'
                                  % (backends[kind].name, kind))

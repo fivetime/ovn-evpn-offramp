@@ -139,6 +139,7 @@ class AgentTestCase(unittest.TestCase):
         self.path = os.path.join(self.dir, 'test.conf')
         self.state_file = os.path.join(self.dir, 'state.json')
         self.t = 1000
+        self.loop_clock = time.monotonic
         self.nb = FakeNb()
         self.k = fakes.FakeKernel()
         self.f = fakes.FakeFrr()
@@ -153,7 +154,8 @@ class AgentTestCase(unittest.TestCase):
         conf = test_config.make_conf(['--config-file', self.path])
         return agent.Agent(conf, nb=self.nb,
                            backends=fakes.mapping(self.k, self.f),
-                           now=lambda: self.t, monotonic=lambda: self.t)
+                           now=lambda: self.t, monotonic=lambda: self.t,
+                           loop_clock=self.loop_clock)
 
     def _writes(self):
         return self.k.writes + self.f.writes
@@ -570,7 +572,7 @@ class TestLoop(AgentTestCase):
         for _ in range(3):
             self._notify_and_step(a)
         self.assertEqual([], runs)
-        self.assertFalse(a._changed)
+        self.assertIsNone(a.pending.nb_since)
         self.nb.snap = with_subnet(self.nb.snap, NEW_SUBNET)
         self._notify_and_step(a)
         self.assertEqual([False], runs)
@@ -697,10 +699,322 @@ class TestLoop(AgentTestCase):
         self.assertFalse(thread.is_alive())
 
 
+class FakeTime:
+    """A clock that makes calls at set times while somebody spends time."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self._calls = []
+
+    def __call__(self):
+        return self.now
+
+    def at(self, when, call):
+        self._calls.append((when, call))
+        self._calls.sort(key=lambda item: item[0])
+
+    def _make_calls(self):
+        while self._calls and self._calls[0][0] <= self.now:
+            self._calls.pop(0)[1]()
+
+    def spend(self, seconds):
+        """Let time pass, with the calls that are due in it."""
+        end = self.now + seconds
+        while self._calls and self._calls[0][0] <= end:
+            self.now = self._calls[0][0]
+            self._make_calls()
+        self.now = end
+
+    def wait(self, timeout):
+        """Stand in for Pending.wait(): the next call ends it."""
+        assert 0 < timeout <= agent.MAX_WAIT, timeout
+        end = self.now + timeout
+        if self._calls and self._calls[0][0] <= end:
+            self.now = self._calls[0][0]
+            self._make_calls()
+        else:
+            self.now = end
+
+
+class TestLoopOrder(AgentTestCase):
+    """The loop in fake time."""
+
+    ROUTES = frozenset({'routes'})
+
+    def setUp(self):
+        super().setUp()
+        self.time = self.loop_clock = FakeTime()
+        # Of each run: when it started and its kinds, None for a full run.
+        self.runs = []
+        self.reports = []
+        self.run_time = 0
+        self.a = self._agent()
+        self.target = self.a.targets[0]
+        self.a.pending.wait = self.time.wait
+        self.real_run = self.target.reconciler.run
+        self.target.reconciler.run = self._run
+        self.a._step()
+        self.assertEqual([None], self._kinds())
+        self.start = self.time.now
+        self.runs.clear()
+
+    def _run(self, *args, **kwargs):
+        self.runs.append((self.time.now, kwargs['kinds']))
+        self.time.spend(self.run_time)
+        report = self.real_run(*args, **kwargs)
+        self.reports.append(report)
+        return report
+
+    def _kinds(self):
+        return [kinds for _, kinds in self.runs]
+
+    def _times(self, kinds):
+        """When runs for these kinds started, since the start."""
+        return [when - self.start for when, run in self.runs if run == kinds]
+
+    def _loop(self, seconds):
+        """Run the loop until so many seconds after the start."""
+        while self.time.now < self.start + seconds:
+            self.a._step()
+
+    def _routes_changed(self):
+        self.a.target_changed('default', self.ROUTES)
+
+    def _every_second(self, seconds, call, offset=0.0):
+        for i in range(seconds):
+            self.time.at(self.start + offset + i, call)
+
+    def test_first_thing_due_goes_first(self):
+        steps = []
+        self.a.reload = lambda: steps.append('reload')
+        self.a._check_nb = lambda: (steps.append('nb'),
+                                    self.a.pending.take_nb())
+        self.a._try_reconcile = lambda target, kinds=None: steps.append(kinds)
+        self.a.request_reload()
+        self.a.notify()
+        self._routes_changed()
+        self.time.now += agent.DEBOUNCE
+        self.target.last_full -= 60
+        self.target.last_announcements -= 15
+        self.a._step()
+        self.a._step()
+        # What the full run would do, but for the other things due.
+        self.target.last_full += 60
+        for _ in range(3):
+            self.a._step()
+        self.target.last_announcements = self.time.now
+        before = self.time.now
+        self.a._step()
+        self.assertEqual(['reload', None, 'nb', self.ROUTES, ANNOUNCEMENTS],
+                         steps)
+        self.assertEqual(before + agent.MAX_WAIT, self.time.now)
+
+    def test_idle_wakeups_do_nothing(self):
+        self._loop(14.5)
+        self.assertEqual([], self.runs)
+        self._loop(61)
+        self.assertEqual([15, 30, 45], self._times(ANNOUNCEMENTS))
+        self.assertEqual([60], self._times(None))
+
+    def test_events_every_second_do_not_delay_the_announcements(self):
+        self._every_second(60, self._routes_changed)
+        self._loop(59.5)
+        self.assertEqual([15, 30, 45], self._times(ANNOUNCEMENTS))
+        partial = self._times(self.ROUTES)
+        self.assertGreater(len(partial), 25)
+        for first, second in zip(partial, partial[1:]):
+            self.assertGreaterEqual(second - first, agent.DEBOUNCE)
+        # Nor the full run, which is the next one with the announcements.
+        self._loop(60.5)
+        self.assertEqual([60], self._times(None))
+
+    def test_slow_runs_for_events_do_not_delay_the_others(self):
+        # Another run for events is always due as soon as one has finished.
+        for source in ('kinds', 'nb', 'both'):
+            with self.subTest(source=source):
+                self.setUp()
+                self.run_time = 2.5
+                if source != 'nb':
+                    self._every_second(200, self._routes_changed, 0.1)
+                if source != 'kinds':
+                    self._every_second(200, self.a.notify, 0.2)
+                    compare = self.a._is_reconciled
+
+                    def slow(target):
+                        self.time.spend(self.run_time)
+                        return compare(target)
+                    self.a._is_reconciled = slow
+                self._loop(200)
+                # One thing of each kind may be in progress or go first.
+                late = self.run_time * (2 if source == 'both' else 1)
+                last_full = last_guards = self.start
+                full = 0
+                for when, kinds in self.runs:
+                    if kinds is None:
+                        self.assertLessEqual(when - last_full, 60 + late)
+                        last_full = when + self.run_time
+                        full += 1
+                    if kinds != self.ROUTES:
+                        self.assertLessEqual(when - last_guards, 15 + late)
+                        last_guards = when + self.run_time
+                self.assertGreaterEqual(full, 3)
+                self.assertLess(self.start + 200 - last_guards, 15 + late)
+
+    def test_event_during_a_run_causes_another_run(self):
+        for kinds, event in ((None, self._routes_changed),
+                             (self.ROUTES, self._routes_changed)):
+            with self.subTest(kinds=kinds):
+                self.setUp()
+                real, events = self.k.routes, [event]
+
+                def routes(device):
+                    if events:
+                        events.pop()()
+                    return real(device)
+                self.k.routes = routes
+                self.a._try_reconcile(self.target, kinds)
+                self.assertEqual([], events)
+                self._loop(5)
+                self.assertEqual([kinds, self.ROUTES], self._kinds())
+
+    def test_nb_change_during_a_run_causes_another_run(self):
+        real, changes = self.k.routes, [NEW_SUBNET]
+
+        def routes(device):
+            if changes:
+                self.nb.snap = with_subnet(self.nb.snap, changes.pop())
+                self.a.notify()
+            return real(device)
+        self.k.routes = routes
+        # A run for a change, in which there is another one.
+        self.nb.snap = with_subnet(self.nb.snap, '2001:db8:5:2::/64')
+        self.a.notify()
+        self._loop(5)
+        self.assertEqual([1, 2], self._times(None))
+        self.assertEqual(2, len(self.runs))
+
+    def test_new_connection_with_the_same_data_causes_a_full_run(self):
+        self.nb.synced_value = False
+        self.a._try_reconcile(self.target, ANNOUNCEMENTS)
+        self.assertFalse(self.reports[-1].nb_synced)
+        self.nb.synced_value = True
+        self.runs.clear()
+        self.a.notify()
+        self._loop(3)
+        self.assertEqual([None], self._kinds())
+        self.assertTrue(self.reports[-1].nb_synced)
+        self._loop(17)
+        self.assertEqual([None, ANNOUNCEMENTS], self._kinds())
+        self.assertTrue(self.reports[-1].nb_synced)
+
+    def test_same_data_and_connection_cause_no_run(self):
+        self.a.notify()
+        self._routes_changed()
+        self._loop(1.5)
+        # The kinds have not been taken without a run.
+        self.assertEqual([self.ROUTES], self._kinds())
+        self.assertIsNone(self.a.pending.nb_since)
+
+    def test_error_while_comparing_the_nb_data_causes_a_full_run(self):
+        real = self.nb.snapshot
+        self.nb.snapshot = mock.Mock(side_effect=[KeyError('x'), real()])
+        self.a.notify()
+        self._loop(3)
+        self.assertEqual([1], self._times(None))
+
+    def test_debounce_counts_from_the_first_event(self):
+        for i in range(20):
+            self.time.at(self.start + i * 0.5, self._routes_changed)
+        self._loop(1.2)
+        self.assertEqual([1], self._times(self.ROUTES))
+
+        self.setUp()
+        self.nb.snap = with_subnet(self.nb.snap, NEW_SUBNET)
+        for i in range(20):
+            self.time.at(self.start + i * 0.5, self.a.notify)
+        self._loop(1.2)
+        self.assertEqual([1], self._times(None))
+
+    def test_run_takes_the_pending_kinds_it_looks_at(self):
+        everything = {'addresses', 'routes', 'announcements'}
+        for kinds, left in ((None, None),
+                            (self.ROUTES, {'addresses', 'announcements'}),
+                            (ANNOUNCEMENTS, {'addresses', 'routes'})):
+            with self.subTest(kinds=kinds):
+                self.a.target_changed('default', everything)
+                self.a._try_reconcile(self.target, kinds)
+                pending = self.a.pending.kinds_since('default')
+                self.assertEqual(left, pending and pending[0])
+
+    def test_timers_follow_what_a_run_looked_at(self):
+        for kinds, full, announcements in (
+                (self.ROUTES, False, False),
+                (ANNOUNCEMENTS, False, True),
+                (frozenset({'routes', 'announcements'}), False, True),
+                (None, True, True)):
+            with self.subTest(kinds=kinds):
+                self.time.now += 1
+                self.a._try_reconcile(self.target, kinds)
+                self.assertEqual(
+                    (full, announcements),
+                    (self.target.last_full == self.time.now,
+                     self.target.last_announcements == self.time.now))
+
+    def test_periodic_full_run_leaves_the_nb_change_pending(self):
+        self.a.notify()
+        self.a._try_reconcile(self.target)
+        self.assertEqual(self.start, self.a.pending.nb_since)
+
+    def test_reload_causes_a_full_run_only_if_it_succeeds(self):
+        options = self.a.options
+        self._configure(reconcile_interval=0)
+        self.a.request_reload()
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR'):
+            self.a._step()
+        self._loop(5)
+        self.assertEqual([], self.runs)
+        self.assertEqual(options, self.a.options)
+
+        self._configure(reconcile_interval=7)
+        self.a.request_reload()
+        before = self.time.now
+        self.a._step()
+        self.assertEqual([(before, None)], self.runs)
+        self.assertEqual(7, self.a.options.reconcile_interval)
+
+    def test_reload_requested_during_a_reload_is_not_lost(self):
+        real, requests = self.a.conf.mutate_config_files, [1]
+
+        def mutate():
+            if requests:
+                requests.pop()
+                self.a.request_reload()
+            return real()
+        with mock.patch.object(self.a.conf, 'mutate_config_files', mutate):
+            self.a.request_reload()
+            self._loop(3)
+        self.assertEqual([None, None], self._kinds())
+
+    def test_failed_runs_are_logged_and_wait_for_the_next_interval(self):
+        def fail(*args, **kwargs):
+            self.runs.append((self.time.now, kwargs['kinds']))
+            raise RuntimeError('boom')
+        self.target.reconciler.run = fail
+        self._routes_changed()
+        with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
+            self._loop(76)
+        self.assertEqual([1], self._times(self.ROUTES))
+        self.assertEqual([15, 30, 45, 75], self._times(ANNOUNCEMENTS))
+        self.assertEqual([60], self._times(None))
+        self.assertEqual(6, len(logs.output))
+        self.assertIn('boom', logs.output[0])
+
+
 class TestOptions(AgentTestCase):
 
     def test_devices(self):
         a = self._agent(static_gateway_addresses='192.0.2.1/24:br-static')
-        self.assertEqual({DEVICE, 'br-static'}, a.options.devices)
+        self.assertEqual({DEVICE, 'br-static'},
+                         agent.configured_devices(a.targets[0].settings))
         self.assertIn(ipaddress.ip_network('10.0.0.0/8'),
                       a.options.settings.protected_prefixes)
