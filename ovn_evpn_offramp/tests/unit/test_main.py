@@ -454,8 +454,13 @@ class TestSamples(test_agent.AgentTestCase):
         return paths
 
     def test_sample_config_loads_and_has_no_real_addresses(self):
-        conf = test_config.make_conf(['--config-file', SAMPLE])
-        # Its TLS files do not exist here.
+        # This host may have the TLS files of the sample, so look for them in
+        # a directory that does not.
+        path = os.path.join(self.dir, 'sample.conf')
+        with open(path, 'w') as f:
+            f.write(self._read(SAMPLE).replace('/etc/ovn-evpn-offramp',
+                                               self.dir))
+        conf = test_config.make_conf(['--config-file', path])
         self.assertRaisesRegex(ValueError, 'ovn_nb_private_key',
                                main.check_config, conf)
         for name in ('ovn_nb_private_key', 'ovn_nb_certificate',

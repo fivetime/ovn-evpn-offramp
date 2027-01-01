@@ -303,9 +303,8 @@ class KernelTestCase(unittest.TestCase):
                      DEVICE, 'metric', '100', 'proto', 'static')
             foreign = self._show(DST).strip()
             self.assertIs(True, self.kernel.add_route(ROUTE))
-        both = self._show(DST)
-        self.assertIn(foreign, both)
-        self.assertEqual(1, both.count('proto 201'))
+        self.assertIn(foreign, self._show(DST))
+        self.assertEqual(1, self._show_numeric(DST).count('proto 201'))
         self.assertEqual({ROUTE, model.Route(DST, OTHER_VIA, DEVICE)},
                          {route for route in self.kernel.routes(DEVICE)
                           if route.dst == DST})
@@ -314,9 +313,13 @@ class KernelTestCase(unittest.TestCase):
             self.assertRaises(kernel.RouteExists, self.kernel.add_route,
                               ROUTE)
 
-    def _show(self, dst):
-        return self._ip('-d', '-6' if ':' in dst else '-4', 'route', 'show',
-                        dst)
+    def _show(self, dst, *options):
+        return self._ip(*options, '-d', '-6' if ':' in dst else '-4',
+                        'route', 'show', dst)
+
+    def _show_numeric(self, dst):
+        # The host may have a name for our protocol.
+        return self._show(dst, '-N')
 
     def _assert_add_refused(self, route):
         before = self._show(route.dst)
@@ -335,7 +338,7 @@ class KernelTestCase(unittest.TestCase):
             self.kernel.add_route(route)
         self.assertEqual(set(routes), self.kernel.routes(DEVICE))
         for route in routes:
-            self.assertIn('proto 201', self._show(route.dst))
+            self.assertIn('proto 201', self._show_numeric(route.dst))
 
     def test_add_route_refuses_when_other_nexthop_exists(self):
         v6, v4 = self._v4_and_v6_routes()
