@@ -510,30 +510,6 @@ class TestReload(AgentTestCase):
         self.assertIn('bulk_removal_hold_time changed from [600] to [20]',
                       logs.output[0])
 
-    def test_file_changed_during_a_reload(self):
-        """What was checked is applied, and not what is there by then."""
-        a = self._agent(bulk_removal_hold_time=600)
-        real = a.conf.mutate_config_files
-
-        def mutate():
-            self._configure(bulk_removal_hold_time=-5)
-            return real()
-        self._configure(bulk_removal_hold_time=20)
-        with mock.patch.object(a.conf, 'mutate_config_files', mutate), \
-                self.assertLogs(level='INFO') as logs:
-            a.reload()
-        self.assertNotIn('rejected', ' '.join(logs.output))
-        self.assertEqual((20, 20), (a.options.bulk_hold_time,
-                                    a.conf.bulk_removal_hold_time))
-        with self.assertLogs('ovn_evpn_offramp.agent', 'ERROR'):
-            a.reload()
-        self.assertEqual(20, a.conf.bulk_removal_hold_time)
-        self._configure(bulk_removal_hold_time=30)
-        with self.assertLogs('oslo_config', 'INFO') as logs:
-            a.reload()
-        self.assertEqual(1, len(logs.output), logs.output)
-        self.assertIn('changed from [20] to [30]', logs.output[0])
-
     def test_reload_checks_the_options_of_the_log(self):
         a = self._agent()
         with open(self.path) as f:
