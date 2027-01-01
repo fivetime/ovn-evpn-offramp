@@ -25,10 +25,11 @@ the agent is ever deleted, and only if all of these agree:
 A route the agent has added also stays, unchanged, while several routers claim
 its destination: a tenant could otherwise take away the route of another one.
 
-A partial run looks at some kinds of objects only. It neither adds nor deletes
-any others, but they count for the guards as in a full run, or it would delete
-what a full run has just refused to. As deletes have an order, it deletes a
-kind only if it looks at all those that go before it as well.
+A partial run looks at some kinds of objects only and neither adds nor deletes
+any others. As deletes have an order, it deletes a kind only if it looks at all
+those that go before it as well. One that can delete something evaluates the
+guards for the objects of all kinds, or it would delete what a full run has
+just refused to. One that cannot leaves the guards and their timers alone.
 
 Only time in which the guards were evaluated counts for both waits: after
 a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
@@ -194,9 +195,6 @@ class Reconciler:
         # How far the wall clock was ahead of the monotonic one when the
         # guards were last evaluated by this process.
         self._clock_offset = None
-        # Our announcements that one of somebody else covered when they were
-        # last listed. Not saved: after a restart, nothing is known.
-        self._last_covered = set()
         # By the kinds of a partial run, as such a run does not see
         # everything; None for full runs.
         self._logged = {}
@@ -219,10 +217,11 @@ class Reconciler:
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
         :param kinds: the kinds to look at, a set that is not empty; None for
-                      all of them. The others are neither added nor deleted,
-                      but still count for the delete guards. A kind is only
-                      deleted if all that are deleted before it are looked
-                      at as well.
+                      all of them. The others are neither added nor deleted.
+                      A kind is only deleted if all that are deleted before
+                      it are looked at as well. Without the announcements,
+                      which go first, nothing is deleted and the delete
+                      guards are not evaluated.
         :param guard_gap: seconds without an evaluation of the delete guards
                           after which their timers start over; must be longer
                           than the interval between runs.
@@ -260,25 +259,29 @@ class Reconciler:
                                     'claims the destination' % _text(route))
         self._report_unconfigured(wanted, devices, report)
 
-        failed = self._add_missing(wanted, actual, enforce, report)
-        if desired is not None and nb_synced:
+        deletable = _deletable(kinds)
+        failed_swaps = {}
+        failed = self._add_missing(wanted, actual, enforce, failed_swaps,
+                                   report)
+        if deletable and desired is not None and nb_synced:
+            unwanted = [(kind, obj) for kind in reversed(base.KINDS)
+                        for obj in sorted(self._owned(kind) - wanted[kind],
+                                          key=repr)
+                        if self._configured(obj, devices)]
             if enforce:
                 self._start_guards(report.time, clock_offset, guard_gap)
-            unwanted = self._unwanted(wanted, actual, devices)
-            deletable = _deletable(kinds)
-            if enforce:
                 if self._delete_unwanted(unwanted, wanted, actual, devices,
                                          deletable, hold_time, report):
                     # What was in the way of an addition may be gone.
                     failed = self._add_missing(wanted, actual, enforce,
-                                               report)
+                                               failed_swaps, report)
             else:
                 report.would_delete.extend(
                     _text(obj) for kind, obj in unwanted
                     if kind in deletable and actual.has(kind, obj))
         report.conflicts.extend(failed.conflicts)
         report.errors.extend(failed.errors)
-        if enforce:
+        if enforce and deletable:
             self._forget_stale_timers()
         if desired is not None:
             self._report_unannounced(desired, actual, report)
@@ -345,37 +348,12 @@ class Reconciler:
         source = self.state if desired is None else desired
         wanted = {kind: set(getattr(source, kind)) for kind in base.KINDS}
         # What somebody else announces already need not be announced.
-        announcements = actual.objects('announcements')
-        foreign = (announcements or set()) - self.state.announcements
-        if announcements is not None:
-            self._last_covered = {prefix for prefix in self.state.announcements
-                                  if _covered(prefix, foreign)}
+        foreign = ((actual.objects('announcements') or set()) -
+                   self.state.announcements)
         wanted['announcements'] = {
             prefix for prefix in wanted['announcements']
             if not _covered(prefix, foreign)}
         return wanted
-
-    def _unwanted(self, wanted, actual, devices):
-        """Return (kind, object) pairs of what we own but is not wanted.
-
-        They are in the order of deletion and of all kinds, whatever this run
-        looks at. Objects on devices that are not configured are left out.
-        """
-        unwanted = {kind: self._owned(kind) - wanted[kind]
-                    for kind in base.KINDS}
-        if actual.objects('announcements') is None:
-            # One that is desired counts as wanted now, as nobody knows
-            # whether it is still covered. That must not end its hold time:
-            # with such a run every few seconds it would never pass. Without
-            # a running timer none is started, and one that was only running
-            # because the announcement was not desired does end.
-            unwanted['announcements'] |= {
-                prefix for prefix in
-                self._last_covered & self.state.announcements
-                if repr(prefix) in self.state.missing_since}
-        return [(kind, obj) for kind in reversed(base.KINDS)
-                for obj in sorted(unwanted[kind], key=repr)
-                if self._configured(obj, devices)]
 
     def _contested(self, desired):
         """Return the routes we own that lead to a contested destination.
@@ -408,9 +386,11 @@ class Reconciler:
 
     # Adding
 
-    def _add_missing(self, wanted, actual, enforce, report):
+    def _add_missing(self, wanted, actual, enforce, failed_swaps, report):
         """Add what is wanted and not there.
 
+        :param failed_swaps: see _add_route(); the same dict for all attempts
+                             of a run.
         :returns: a Report with only the conflicts and errors, so that those
                   of a first attempt can be dropped for those of a second.
         """
@@ -421,7 +401,8 @@ class Reconciler:
                 if not actual.listed(kind, obj):
                     continue
                 if kind == 'routes':
-                    self._add_route(obj, actual, enforce, attempt)
+                    self._add_route(obj, actual, enforce, failed_swaps,
+                                    attempt)
                 elif actual.has(kind, obj):
                     continue
                 elif not enforce:
@@ -431,7 +412,17 @@ class Reconciler:
                               attempt)
         return attempt
 
-    def _add_route(self, route, actual, enforce, report):
+    def _add_route(self, route, actual, enforce, failed_swaps, report):
+        """Add a route, or change the one we have to its destination.
+
+        :param failed_swaps: maps the routes for which _swap_route() failed in
+                             this run to a Report with the reasons. It is not
+                             tried again, as it interrupts the traffic.
+        """
+        if route in failed_swaps:
+            report.conflicts.extend(failed_swaps[route].conflicts)
+            report.errors.extend(failed_swaps[route].errors)
+            return
         backend = self.backends['routes']
         others = {other for other in actual.objects('routes')
                   if other.dst == route.dst and other != route}
@@ -454,7 +445,12 @@ class Reconciler:
         elif 'routes' in backend.capabilities.replace:
             there = self._add(backend.replace, 'routes', route, actual, report)
         else:
-            there = self._swap_route(*others, route, actual, report)
+            swap = dataclasses.replace(report, conflicts=[], errors=[])
+            there = self._swap_route(*others, route, actual, swap)
+            report.conflicts.extend(swap.conflicts)
+            report.errors.extend(swap.errors)
+            if not there:
+                failed_swaps[route] = swap
         if there:
             # This is now the only route to the destination, so any other one
             # we own is gone. Restoring it later would undo the change.
@@ -495,7 +491,8 @@ class Reconciler:
         if not ours:
             # Either it is gone, or it was not removed or is there again
             # because it is somebody else's.
-            LOG.warning('%s: not owned any more', _text(old))
+            report.errors.append('%s: not owned any more, it is gone or '
+                                 'somebody else\'s' % _text(old))
             self.state.routes.discard(old)
         return False
 
@@ -633,7 +630,8 @@ class Reconciler:
         The timers do not depend on what this run can list or delete: the
         result also has objects of the kinds that a partial run leaves alone
         and of those that could not be listed, so that the bulk guard sees
-        them.
+        them. If the announcements could not be listed, one is unwanted only
+        if it is not desired.
         """
         timers = self.state.missing_since
         for key in set(timers) - {repr(obj) for _, obj in unwanted}:

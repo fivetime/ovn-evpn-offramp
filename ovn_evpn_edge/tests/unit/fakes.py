@@ -26,11 +26,11 @@ class FakeKernel(base.Backend):
     """Like kernel.Kernel, on sets of addresses and routes.
 
     ``owned_proto`` holds the routes that carry the protocol number of the
-    agent. ``fail_devices`` do not exist; the methods named in
-    ``fail_writes`` raise a plain KernelError; a (method, object) pair there
-    only does so for that object. ``capabilities`` replaces those of the real
-    one. The objects in ``appearing``
-    are added by somebody else just before the agent adds them.
+    agent. ``fail_devices`` do not exist; the methods named in ``fail_writes``
+    raise a plain KernelError; a (method, object) pair there only does so for
+    that object. The objects in ``appearing`` are added by somebody else just
+    before the agent adds them. ``capabilities`` replaces those of the real
+    one.
     """
 
     name = kernel.Kernel.name

@@ -1214,7 +1214,8 @@ class TestReconciler(unittest.TestCase):
         for t, kinds in enumerate(SUBSETS, 32):
             with self.subTest(kinds=kinds):
                 report = self._run(desired, at=t, kinds=kinds)
-                self.assertEqual(3, len(report.refused))
+                self.assertEqual(3 if 'announcements' in kinds else 0,
+                                 len(report.refused))
                 self.assertEqual([], self._writes() + report.deleted)
         self.assertEqual(6, len(self._owned()))
         # Also not when a full run would do it.
@@ -1267,52 +1268,80 @@ class TestReconciler(unittest.TestCase):
         self._run(without(D, R1), at=32)
         self.assertEqual({R2}, self.st.routes)
 
-    def test_covered_announcement_waits_through_partial_runs(self):
+    def test_kernel_runs_leave_the_guards_alone(self):
         self._converge()
         self.f.all_networks.add(AGGREGATE)
-        self._run(at=0)
+        desired = without(D, R1)
+        self._run(desired, at=0)
+        timers = {repr(R1): 0, repr(N6): 0}
+        self.assertEqual(timers, self.st.missing_since)
+        kernel_kinds = [k for k in SUBSETS if 'announcements' not in k]
+        self.assertEqual(3, len(kernel_kinds))
         for t in range(1, 30):
-            self._run(at=t, kinds=DEVICE_KINDS)
-            self.assertEqual({repr(N6): 0}, self.st.missing_since)
-        # Nor does an outage of FRR change it.
-        self.f.down = True
-        self._run(at=30)
-        self.assertEqual({repr(N6): 0}, self.st.missing_since)
-        self.f.down = False
-        self.assertEqual([N6], self._run(at=31).deleted)
-        self.assertEqual([('del_network', N6)], self._writes())
-
-    def test_covered_announcement_gets_no_timer_while_not_listed(self):
-        self._converge()
-        self.f.all_networks.add(AGGREGATE)
-        self._run(at=0)
-        # The gap ends the timer, and this run cannot tell if it is covered.
-        self._run(at=1000, kinds=DEVICE_KINDS)
-        self.assertEqual({}, self.st.missing_since)
-        self.assertEqual(1, len(self._run(at=1001).held))
-        self.assertEqual({repr(N6): 1001}, self.st.missing_since)
-
-    def test_no_longer_covered_announcement_loses_its_timer(self):
-        self._converge()
-        self.f.all_networks.add(AGGREGATE)
-        self._run(at=0)
-        self._run(at=10, kinds=DEVICE_KINDS)
-        self.f.all_networks.discard(AGGREGATE)
-        self._run(at=20, kinds=ANNOUNCEMENTS)
-        self.assertEqual({}, self.st.missing_since)
-        self._run(at=40, kinds=DEVICE_KINDS)
-        self.assertEqual({}, self.st.missing_since)
-
-    def test_timers_of_undesired_announcements_in_partial_runs(self):
-        self._converge()
-        self._run(without(D, N4), at=0, kinds=DEVICE_KINDS)
-        self.assertEqual({repr(N4): 0}, self.st.missing_since)
-        self._run(D, at=10, kinds=DEVICE_KINDS)
-        self.assertEqual({}, self.st.missing_since)
-        self._run(without(D, N4), at=20, kinds=DEVICE_KINDS)
-        report = self._run(without(D, N4), at=31)
+            # Also with other data, and if it is not current.
+            for kinds in kernel_kinds:
+                for data, synced in ((desired, True), (D, True),
+                                     (NOTHING, True), (desired, False),
+                                     (None, False)):
+                    report = self._run(data, at=t, kinds=kinds,
+                                       nb_synced=synced)
+                    self.assertEqual([], report.held + report.refused +
+                                     report.deleted + report.would_delete)
+                    self.assertEqual(timers, self.st.missing_since)
+                    self.assertEqual(0, self.st.guard_checked)
         self.assertEqual([], self._writes())
-        self._assert_mentions(N4, report.held)
+        report = self._run(desired, at=30)
+        self.assertEqual(sorted([repr(R1), N6]), report.deleted)
+
+    def test_kernel_run_does_not_forget_stale_timers(self):
+        self._converge()
+        new = dataclasses.replace(R1, via=OTHER_VIA)
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        self.k.fail_writes = {'replace_route'}
+        self._run(desired, at=0)
+        self.k.fail_writes = set()
+        # R1 is not ours any more after this.
+        self._run(desired, at=10, kinds=DEVICE_KINDS)
+        self.assertEqual({new, R2}, self.st.routes)
+        self.assertEqual({repr(R1): 0}, self.st.missing_since)
+        self._run(desired, at=20)
+        self.assertEqual({}, self.st.missing_since)
+
+    def test_kernel_runs_do_not_hide_a_gap(self):
+        self._converge()
+        self._run(without(D, R1), at=0)
+        for t in range(10, 1000, 10):
+            self._run(without(D, R1), at=t, kinds=DEVICE_KINDS)
+        report = self._run(without(D, R1), at=1000)
+        self._assert_mentions(repr(R1), report.held)
+        self.assertEqual([], self._writes())
+
+    def _assert_covered_hold_starts_over(self, *, covered_at_end):
+        """Cover all our announcements, then let FRR fail for a while."""
+        self._converge()
+        foreign = {'100.64.0.0/14', '203.0.112.0/23', AGGREGATE}
+        self.f.all_networks |= foreign
+        self.assertEqual(3, len(self._run(at=1).held))
+        self.f.down = True
+        for t in range(61, 1000, 60):
+            self._run(at=t)
+            self._run(at=t + 1, kinds=DEVICE_KINDS)
+        if covered_at_end:
+            desired = D
+        else:
+            self.f.all_networks -= foreign
+            desired = without(D, *D.announcements)
+            self._run(desired, at=1000)
+        self.f.down = False
+        report = self._run(desired, at=1001)
+        self.assertEqual(3, len(report.held))
+        self.assertEqual([], report.deleted + self._writes())
+
+    def test_outage_does_not_age_timers_of_covered_then_undesired(self):
+        self._assert_covered_hold_starts_over(covered_at_end=False)
+
+    def test_outage_does_not_age_timers_of_covered(self):
+        self._assert_covered_hold_starts_over(covered_at_end=True)
 
     def test_partial_run_logs_an_entry_once(self):
         logging.disable(logging.NOTSET)
@@ -1367,12 +1396,35 @@ class TestReconciler(unittest.TestCase):
         self._run(desired, at=93)
         self.assertEqual({new, R2}, self.st.routes)
 
+    def test_failed_swap_is_not_repeated_in_the_same_run(self):
+        new, desired = self._swap()
+        other = model.Route('2001:db8:1::/64', OTHER_VIA, DEVICE)
+        self._run(dataclasses.replace(D, routes=D.routes | {other}), at=0)
+        # Deleting R2 makes the run add what is missing once more.
+        desired = dataclasses.replace(D, routes=frozenset({new, other}))
+        self.k.fail_writes = {('add_route', new)}
+        self._run(desired, at=1)
+        self._clear_writes()
+        report = self._run(desired, at=31)
+        self.assertEqual([repr(R2)], report.deleted)
+        self.assertEqual([('del_route', R1), ('add_route', new),
+                          ('add_route', R1), ('del_route', R2)],
+                         self._writes())
+        self.assertEqual(1, len(report.errors))
+        self._assert_mentions(repr(new), report.errors)
+        self.assertEqual({R1, other}, self.st.routes)
+        # The next run tries again.
+        self.k.fail_writes = set()
+        self._run(desired, at=32)
+        self.assertEqual({new, other}, self.st.routes)
+
     def test_old_route_that_cannot_be_put_back(self):
         new, desired = self._swap()
         self.k.fail_writes = {'add_route'}
         report = self._run(desired)
-        self.assertEqual(2, len(report.errors))
+        self.assertEqual(3, len(report.errors))
         self._assert_mentions('%r: cannot be put back' % R1, report.errors)
+        self._assert_mentions('%r: not owned any more' % R1, report.errors)
         # It has been looked up that it is gone.
         self.assertEqual({R2}, self.st.routes)
 
@@ -1401,6 +1453,7 @@ class TestReconciler(unittest.TestCase):
         self.k.owned_proto.discard(R1)
         report = self._run(desired)
         self._assert_mentions(repr(new), report.conflicts)
+        self._assert_mentions('%r: not owned any more' % R1, report.errors)
         self.assertEqual({R1, R2}, self.k.all_routes)
         self.assertEqual({R2}, self.st.routes)
         self._clear_writes()
