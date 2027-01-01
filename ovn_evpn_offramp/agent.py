@@ -59,6 +59,8 @@ class Options:
     reconcile_interval: int
     announcement_reconcile_interval: int
     hold_time: int
+    bulk_hold_time: int
+    automatic_removal: frozenset[str]
     settings: model.Settings
 
     @classmethod
@@ -72,6 +74,8 @@ class Options:
                    announcement_reconcile_interval=(
                        conf.announcement_reconcile_interval),
                    hold_time=conf.removal_hold_time,
+                   bulk_hold_time=conf.bulk_removal_hold_time,
+                   automatic_removal=frozenset(conf.automatic_removal),
                    settings=config.load_settings(conf))
 
     @property
@@ -172,7 +176,9 @@ class Agent:
             report = target.reconciler.run(
                 desired, devices=configured_devices(target.settings),
                 nb_synced=nb_synced, enforce=options.enforce,
-                hold_time=options.hold_time, kinds=kinds,
+                hold_time=options.hold_time,
+                bulk_hold_time=options.bulk_hold_time,
+                automatic_removal=options.automatic_removal, kinds=kinds,
                 guard_gap=options.guard_gap)
             target.snapshot_sync_id = sync_id
             return report

@@ -50,6 +50,9 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(60, conf.reconcile_interval)
         self.assertEqual(15, conf.announcement_reconcile_interval)
         self.assertEqual(30, conf.removal_hold_time)
+        self.assertEqual(600, conf.bulk_removal_hold_time)
+        self.assertEqual(['addresses', 'routes', 'announcements'],
+                         conf.automatic_removal)
         self.assertIsNone(conf.frr.bgp_as)
         self.assertEqual('/var/lib/ovn-evpn-offramp/state.json',
                          conf.state_file)
@@ -133,6 +136,34 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         with self.assertRaises(cfg.ConfigFileValueError):
             conf.mode
 
+    def test_bulk_removal_hold_time(self):
+        for value in (0, 7200):
+            conf = make_conf_from_text(
+                '[DEFAULT]\nbulk_removal_hold_time = %d\n' % value)
+            self.assertEqual(value, conf.bulk_removal_hold_time)
+        for value in ('-1', 'never'):
+            conf = make_conf_from_text(
+                '[DEFAULT]\nbulk_removal_hold_time = %s\n' % value)
+            with self.assertRaisesRegex(cfg.ConfigFileValueError,
+                                        'bulk_removal_hold_time'):
+                conf.bulk_removal_hold_time
+
+    def test_automatic_removal(self):
+        for value, expected in (
+                ('', []), ('routes', ['routes']),
+                ('announcements , routes', ['announcements', 'routes'])):
+            with self.subTest(value=value):
+                conf = make_conf_from_text(
+                    '[DEFAULT]\nautomatic_removal = %s\n' % value)
+                self.assertEqual(expected, conf.automatic_removal)
+        for value in ('route', 'routes, all', 'Routes'):
+            with self.subTest(value=value):
+                conf = make_conf_from_text(
+                    '[DEFAULT]\nautomatic_removal = %s\n' % value)
+                with self.assertRaisesRegex(cfg.ConfigFileValueError,
+                                            'automatic_removal'):
+                    conf.automatic_removal
+
     def test_load_settings_needs_something_to_manage(self):
         conf = make_conf_from_text(
             '[offramp]\npublic_ipv6_prefixes = 2001:db8::/48\n')
@@ -145,7 +176,8 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         # Everything else needs a restart.
         self.assertEqual(
             {'mode', 'reconcile_interval', 'announcement_reconcile_interval',
-             'removal_hold_time'},
+             'removal_hold_time', 'bulk_removal_hold_time',
+             'automatic_removal'},
             {opt.name for opt in config.default_opts if opt.mutable})
         self.assertEqual([], [opt.name for opt in config.ovn_opts
                               if opt.mutable])

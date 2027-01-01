@@ -49,7 +49,9 @@ def config_text(**options):
         'DEFAULT': {'mode': 'enforce', 'state_file': None,
                     'reconcile_interval': None,
                     'announcement_reconcile_interval': None,
-                    'removal_hold_time': None},
+                    'removal_hold_time': None,
+                    'bulk_removal_hold_time': None,
+                    'automatic_removal': None},
         'frr': {'bgp_as': 64500},
         'ovn': {'ovn_nb_connection': 'tcp:127.0.0.1:1',
                 'ovn_nb_private_key': None, 'ovn_nb_certificate': None,
@@ -448,10 +450,13 @@ class TestReload(AgentTestCase):
         a = self._agent(mode='observe')
         before = a.options
         new = {'mode': 'enforce', 'reconcile_interval': 7,
-               'announcement_reconcile_interval': 3, 'removal_hold_time': 1}
+               'announcement_reconcile_interval': 3, 'removal_hold_time': 1,
+               'bulk_removal_hold_time': 5, 'automatic_removal': 'routes'}
         for bad in ({'public_ipv6_prefixes': 'garbage'},
                     {'reconcile_interval': 0},
                     {'mode': 'delete-everything'},
+                    {'bulk_removal_hold_time': -1},
+                    {'automatic_removal': 'routes, everything'},
                     # Nothing left to manage: the agent would not start.
                     {'external_network_devices': None}):
             with self.subTest(bad=bad):
@@ -471,10 +476,29 @@ class TestReload(AgentTestCase):
         self._configure(**new)
         a.reload()
         self.assertEqual(
-            (True, 7, 3, 1),
+            (True, 7, 3, 1, 5, {'routes'}),
             (a.options.enforce, a.options.reconcile_interval,
-             a.options.announcement_reconcile_interval, a.options.hold_time))
+             a.options.announcement_reconcile_interval, a.options.hold_time,
+             a.options.bulk_hold_time, a.options.automatic_removal))
         self._assert_complete()
+
+    def test_reload_changes_what_is_removed_and_when(self):
+        a = self._converged(automatic_removal='')
+        self.nb.snap = EMPTY
+        a.reconcile_once()
+        self.t += 31
+        self.assertEqual(8, len(a.reconcile_once().manual))
+
+        self._configure(automatic_removal='routes, routes')
+        a.reload()
+        report = a.reconcile_once()
+        self.assertEqual((2, 6), (len(report.refused), len(report.manual)))
+        self.assertEqual([], self._writes())
+
+        self._configure(automatic_removal='routes', bulk_removal_hold_time=0)
+        a.reload()
+        self.assertEqual(['del_route'] * 2,
+                         [name for name, _ in self._writes()])
 
     def test_reload_switches_observe_to_enforce(self):
         a = self._agent(mode='observe')

@@ -153,12 +153,19 @@ and stop it from doing so.
 Some deletes are delayed or not done at all:
 
 * The gateway address of a pool is only removed after ``removal_hold_time``
-  plus ten minutes. The same holds if everything the agent owns of a kind
-  (addresses, routes or announcements), or a large part of all it owns, is to
-  go at once: that looks more like bad data than like a change. Every object in
-  the batch, which is all that is due at the time, must have been unwanted for
-  the hold time plus ten minutes, so one that joins later makes all of them
-  wait again. Until then the status lists them under ``refused``.
+  plus ``bulk_removal_hold_time``, which is ten minutes by default. The same
+  holds if everything the agent owns of a kind (addresses, routes or
+  announcements), or a large part of all it owns, is to go at once: that looks
+  more like bad data than like a change. Every object in the batch, which is
+  all that is due at the time, must have been unwanted for the sum of both
+  times, so one that joins later makes all of them wait again. Until then the
+  status lists them under ``refused``.
+* Only the kinds listed in ``automatic_removal`` are removed, by default all.
+  Leave ``addresses`` out, for example, so that the gateway address of a pool
+  is never withdrawn without a person. Objects of the other kinds are listed
+  under ``manual`` after ``removal_hold_time`` and stay until somebody removes
+  them by hand. A route still makes way for a new one to the same destination.
+  If you list a kind again, what has waited long enough is removed at once.
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named

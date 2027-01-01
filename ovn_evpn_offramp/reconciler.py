@@ -18,9 +18,14 @@ the agent is ever deleted, and only if all of these agree:
 * the object has been unwanted for the hold time;
 * the deletes at once are not suspicious, which they are if they are many, the
   last ones of their kind, or include an address, whose loss would cut off a
-  whole pool; unless every one of them has been unwanted for BULK_PERSIST
-  seconds longer than the hold time;
+  whole pool; unless every one of them has been unwanted for the bulk hold
+  time longer than the hold time;
 * what replaces it, if anything does, is installed.
+
+The operator can exclude kinds from being deleted. What is unwanted of them is
+only reported after the hold time, for a person to remove it, and is no part of
+the deletes that are looked at for being suspicious. This does not apply to
+changes: a route makes way for a wanted one to the same destination as always.
 
 A route the agent has added also stays, unchanged, while several routers claim
 its destination: a tenant could otherwise take away the route of another one.
@@ -48,10 +53,9 @@ from ovn_evpn_offramp.backends import base
 LOG = logging.getLogger(__name__)
 
 # More deletes at once than this, and than half of what the agent owns, are
-# refused until each of them has been due for BULK_PERSIST seconds; see
+# refused until each of them has been due for the bulk hold time; see
 # _is_bulk() for what else is.
 BULK_MIN = 3
-BULK_PERSIST = 600
 # Seconds between two runs that evaluate the delete guards, after which
 # nothing is known about the time in between; the default of run().
 GUARD_GAP = 180
@@ -60,7 +64,7 @@ GUARD_GAP = 180
 _LOGGED = {'added': logging.INFO, 'deleted': logging.INFO,
            'would_add': logging.INFO, 'would_delete': logging.INFO,
            'held': logging.INFO, 'refused': logging.ERROR,
-           'contested': logging.WARNING,
+           'manual': logging.WARNING, 'contested': logging.WARNING,
            'conflicts': logging.WARNING, 'errors': logging.ERROR,
            'problems': logging.WARNING}
 
@@ -72,8 +76,10 @@ class Report:
     Every list holds sorted, human-readable strings. ``desired`` and
     ``actual`` map 'addresses', 'routes' and 'announcements' to such lists;
     ``actual`` is what was there before the run changed anything, without the
-    parts that were not or could not be listed. ``contested`` has the routes
-    of the agent that only stay because several routers claim the destination.
+    parts that were not or could not be listed. ``manual`` has what the agent
+    would delete if it were allowed to delete that kind. ``contested`` has the
+    routes of the agent that only stay because several routers claim the
+    destination.
     """
 
     time: float
@@ -85,6 +91,7 @@ class Report:
     would_delete: list[str] = dataclasses.field(default_factory=list)
     held: list[str] = dataclasses.field(default_factory=list)
     refused: list[str] = dataclasses.field(default_factory=list)
+    manual: list[str] = dataclasses.field(default_factory=list)
     contested: list[str] = dataclasses.field(default_factory=list)
     conflicts: list[str] = dataclasses.field(default_factory=list)
     errors: list[str] = dataclasses.field(default_factory=list)
@@ -156,6 +163,10 @@ class _Actual:
     def has(self, kind, obj):
         return obj in self._parts.get((kind, _scope(obj)), ())
 
+    def gone(self, kind, obj):
+        """Whether it is known not to exist."""
+        return self.listed(kind, obj) and not self.has(kind, obj)
+
     def add(self, kind, obj):
         self._parts[kind, _scope(obj)].add(obj)
 
@@ -201,7 +212,8 @@ class Reconciler:
         self._wrote = False
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
-            kinds=None, guard_gap=GUARD_GAP):
+            bulk_hold_time=600, automatic_removal=base.KINDS, kinds=None,
+            guard_gap=GUARD_GAP):
         """Reconcile once and save the state file.
 
         A partial run that has written nothing to a backend does not save it
@@ -220,6 +232,12 @@ class Reconciler:
                           nothing is deleted otherwise.
         :param enforce: False to only report what would be done.
         :param hold_time: seconds an object must be unwanted to be deleted.
+        :param bulk_hold_time: seconds on top of hold_time that all objects of
+                               a bulk delete must be unwanted.
+        :param automatic_removal: the kinds that may be deleted. What is
+                                  unwanted of the others is reported as
+                                  'manual' and stays, except for a route that
+                                  another one to its destination replaces.
         :param kinds: the kinds to look at, a set that is not empty; None for
                       all of them. The others are neither added nor deleted.
                       A kind is only deleted if all that are deleted before
@@ -274,17 +292,26 @@ class Reconciler:
                         for obj in sorted(self._owned(kind) - wanted[kind],
                                           key=repr)
                         if self._configured(obj, devices)]
+            manual = {(kind, obj) for kind, obj in unwanted
+                      if kind not in automatic_removal and
+                      not self._is_replaced(kind, obj, wanted)}
             if enforce:
                 self._start_guards(report.time, clock_offset, guard_gap)
-                if self._delete_unwanted(unwanted, wanted, actual, devices,
-                                         deletable, hold_time, report):
+                if self._delete_unwanted(unwanted, manual, wanted, actual,
+                                         devices, deletable, hold_time,
+                                         bulk_hold_time, report):
                     # What was in the way of an addition may be gone.
                     failed = self._add_missing(wanted, actual, enforce,
                                                failed_swaps, report)
             else:
                 report.would_delete.extend(
                     _text(obj) for kind, obj in unwanted
-                    if kind in deletable and actual.has(kind, obj))
+                    if kind in deletable and actual.has(kind, obj) and
+                    (kind, obj) not in manual)
+                self._report_manual(
+                    [(kind, obj) for kind, obj in manual
+                     if kind in deletable and not actual.gone(kind, obj)],
+                    report)
         report.conflicts.extend(failed.conflicts)
         report.errors.extend(failed.errors)
         if enforce and deletable:
@@ -557,34 +584,61 @@ class Reconciler:
                 self.state.guard_checked += step
         self._clock_offset = offset
 
-    def _delete_unwanted(self, unwanted, wanted, actual, devices, deletable,
-                         hold_time, report):
+    @staticmethod
+    def _is_replaced(kind, obj, wanted):
+        """Whether deleting an unwanted object is part of a change.
+
+        That is only so for a route, if there is to be another one to the same
+        destination. An address that gets another prefix length does not
+        count, as the old network loses its gateway.
+        """
+        return kind == 'routes' and any(new.dst == obj.dst
+                                        for new in wanted[kind])
+
+    @staticmethod
+    def _report_manual(objects, report):
+        report.manual.extend(
+            '%s: unwanted, to be removed by hand (automatic_removal)'
+            % _text(obj) for _, obj in objects)
+
+    def _delete_unwanted(self, unwanted, manual, wanted, actual, devices,
+                         deletable, hold_time, bulk_hold_time, report):
         """Delete the unwanted objects the guards let through.
 
         :param unwanted: (kind, object) pairs of what we own, in the order of
                          deletion.
+        :param manual: the set of those that only a person may delete.
         :param deletable: the kinds this run may delete. The others only
                           count for the guards.
         :returns: whether something is gone that can be in the way of an
                   addition.
         """
-        due = self._due(unwanted, hold_time, report)
+        due = self._due(unwanted, manual, hold_time, report)
+        by_hand = [(kind, obj) for kind, obj in due
+                   if (kind, obj) in manual and kind in deletable]
+        due = [pair for pair in due if pair not in manual]
         # Objects on unconfigured devices cannot be deleted: leave them out.
         owned = collections.Counter(
             kind for kind in base.KINDS for obj in self._owned(kind)
             if self._configured(obj, devices))
+        # Giving up what somebody has removed deletes nothing, so it does not
+        # depend on the deletes that the bulk guard looks at.
+        for kind, obj in by_hand:
+            if actual.gone(kind, obj):
+                self._forget_gone(kind, obj)
+        self._report_manual([(kind, obj) for kind, obj in by_hand
+                             if not actual.gone(kind, obj)], report)
         # What is already gone counts as well: that so much is unwanted is
         # what makes the desired state suspicious.
-        if self._refuse_bulk(due, owned, hold_time, report):
+        if self._refuse_bulk(due, owned, hold_time, bulk_hold_time, report):
             return False
 
         deleted = []
         for kind, obj in due:
             if kind not in deletable or not actual.listed(kind, obj):
                 continue
-            if not actual.has(kind, obj):
-                LOG.info('%s: not wanted and already gone', _text(obj))
-                self._owned(kind).discard(obj)
+            if actual.gone(kind, obj):
+                self._forget_gone(kind, obj)
                 continue
             awaited = self._awaited_replacement(kind, obj, wanted, actual)
             if awaited is not None:
@@ -600,6 +654,10 @@ class Reconciler:
             else:
                 deleted.append((kind, obj))
         return self._confirm_deleted(deleted, actual, report)
+
+    def _forget_gone(self, kind, obj):
+        LOG.info('%s: not wanted and already gone', _text(obj))
+        self._owned(kind).discard(obj)
 
     @staticmethod
     def _awaited_replacement(kind, obj, wanted, actual):
@@ -633,7 +691,7 @@ class Reconciler:
                 return new
         return None
 
-    def _due(self, unwanted, hold_time, report):
+    def _due(self, unwanted, manual, hold_time, report):
         """Update the hold timers and return what has passed the hold time.
 
         The timers do not depend on what this run can list or delete: the
@@ -652,8 +710,9 @@ class Reconciler:
             since = min(timers.get(repr(obj), report.time), report.time)
             timers[repr(obj)] = since
             if report.time - since < hold_time:
-                report.held.append('%s: not wanted any more, deleted after '
-                                   '%g s' % (_text(obj), hold_time))
+                report.held.append('%s: not wanted any more, %s after %g s' % (
+                    _text(obj), 'to be removed by hand'
+                    if (kind, obj) in manual else 'deleted', hold_time))
             else:
                 due.append((kind, obj))
         return due
@@ -669,7 +728,7 @@ class Reconciler:
                 kinds['addresses'] > 0 or
                 any(count == owned[kind] for kind, count in kinds.items()))
 
-    def _refuse_bulk(self, due, owned, hold_time, report):
+    def _refuse_bulk(self, due, owned, hold_time, bulk_hold_time, report):
         """Whether these deletes are not to be believed yet.
 
         The one that became unwanted last decides. Otherwise bad data could
@@ -678,12 +737,12 @@ class Reconciler:
         if not self._is_bulk(due, owned):
             return False
         since = max(self.state.missing_since[repr(obj)] for _, obj in due)
-        if report.time - since >= hold_time + BULK_PERSIST:
+        if report.time - since >= hold_time + bulk_hold_time:
             return False
         report.refused.extend(
             '%s: not deleted yet, as an address, all objects of a kind or too '
             'many objects would go (%d of %d); done if still so after %d s'
-            % (_text(obj), len(due), owned.total(), BULK_PERSIST)
+            % (_text(obj), len(due), owned.total(), bulk_hold_time)
             for _, obj in due)
         return True
 

@@ -38,7 +38,7 @@ SAMPLE = os.path.join(ETC, 'ovn-evpn-offramp.conf.sample')
 UNIT = os.path.join(ETC, 'systemd/ovn-evpn-offramp.service')
 
 LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
-         'contested', 'conflicts', 'errors', 'problems')
+         'manual', 'contested', 'conflicts', 'errors', 'problems')
 
 DOCUMENTATION = [ipaddress.ip_network(prefix) for prefix in (
     '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32')]
@@ -81,6 +81,10 @@ class TestRun(MainTestCase):
         self._assert_refused('garbage', public_ipv6_prefixes='garbage')
         self._assert_refused('mode', mode='delete-everything')
         self._assert_refused('reconcile_interval', reconcile_interval=0)
+        self._assert_refused('bulk_removal_hold_time',
+                             bulk_removal_hold_time=-1)
+        self._assert_refused('automatic_removal',
+                             automatic_removal='routes, everything')
         self._assert_refused('ovn_nb_connection', ovn_nb_connection='nohost')
         self._assert_refused('static_gateway_addresses',
                              external_network_devices=None)
@@ -290,6 +294,18 @@ class TestStatus(MainTestCase):
                          (after.st_ino, after.st_mtime_ns))
         self.assertEqual({'test.conf', 'state.json'},
                          set(os.listdir(self.dir)))
+
+    def test_status_lists_what_is_to_be_removed_by_hand(self):
+        a = self._converged(automatic_removal='routes, announcements')
+        self.assertIn('\nmanual: 0\n', self._main('status')[1])
+        self.nb.snap = test_agent.EMPTY
+        a.reconcile_once()
+        self.t += 31
+        a.reconcile_once()
+        self.assertRegex(
+            self._main('status')[1],
+            r'(?m)^manual: 3\n(  - Address\(.*\): unwanted, to be removed by '
+            r'hand \(automatic_removal\)\n){3}')
 
     def test_status_does_not_need_a_valid_agent_configuration(self):
         self._converged()

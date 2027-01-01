@@ -26,6 +26,19 @@ announcement_reconcile_interval = 15
 # Seconds an object of the agent must stay unwanted before it is removed.
 removal_hold_time = 30
 
+# Seconds, on top of removal_hold_time, that every object of a bulk removal
+# must stay unwanted before any of them is removed. A removal is a bulk one if
+# it has a gateway address, everything the agent owns of a kind, or a large
+# part of all it owns. 0 means that it waits no longer than any other.
+bulk_removal_hold_time = 600
+
+# What the agent removes when it is not wanted any more: any of addresses,
+# routes and announcements. Other kinds stay until somebody removes them by
+# hand, and are listed under "manual" in the status. Empty means that nothing
+# is ever removed. The next hop of a route is changed in any case. If you add a
+# kind here, what has been waiting long enough by then is removed at once.
+automatic_removal = addresses, routes, announcements
+
 # File recording what the agent has added; only that is ever removed. Without
 # it nothing is. Needs a restart.
 state_file = /var/lib/ovn-evpn-offramp/state.json

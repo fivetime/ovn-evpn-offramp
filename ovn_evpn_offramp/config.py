@@ -17,6 +17,7 @@
 import ipaddress
 
 from oslo_config import cfg
+from oslo_config import types
 
 from ovn_evpn_offramp import backends
 from ovn_evpn_offramp.backends import base
@@ -48,6 +49,25 @@ default_opts = [
                mutable=True,
                help='Time (seconds) an object must stay unwanted before it '
                     'is removed.'),
+    cfg.IntOpt('bulk_removal_hold_time',
+               default=600,
+               min=0,
+               mutable=True,
+               help='Time (seconds), on top of removal_hold_time, that every '
+                    'object of a bulk removal must stay unwanted before any '
+                    'of them is removed. A removal is a bulk one if it has '
+                    'an address, all objects of a kind or very many '
+                    'objects.'),
+    cfg.ListOpt('automatic_removal',
+                item_type=types.String(choices=base.KINDS),
+                default=list(base.KINDS),
+                mutable=True,
+                help='The kinds of objects that the agent removes when they '
+                     'are not wanted any more. Those of other kinds are only '
+                     'reported, to be removed by hand. Empty means that '
+                     'nothing is ever removed. Replacing a route by another '
+                     'one to the same destination is a change, which this '
+                     'does not prevent.'),
     cfg.StrOpt('state_file',
                default='/var/lib/ovn-evpn-offramp/state.json',
                help='File recording the objects added by the agent.'),
