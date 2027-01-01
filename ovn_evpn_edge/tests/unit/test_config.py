@@ -14,9 +14,14 @@ import ipaddress
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from oslo_config import cfg
 
+from ovn_evpn_edge import backends
+from ovn_evpn_edge.backends import base
+from ovn_evpn_edge.backends import frr
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import config
 from ovn_evpn_edge import model
 
@@ -43,7 +48,7 @@ class TestConfig(unittest.TestCase):
         conf = make_conf([])
         self.assertEqual('observe', conf.mode)
         self.assertEqual(60, conf.reconcile_interval)
-        self.assertEqual(15, conf.frr_reconcile_interval)
+        self.assertEqual(15, conf.announcement_reconcile_interval)
         self.assertEqual(30, conf.removal_hold_time)
         self.assertIsNone(conf.frr.bgp_as)
         self.assertEqual('/var/lib/ovn-evpn-edge/state.json', conf.state_file)
@@ -138,7 +143,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
     def test_mutable_options(self):
         # Everything else needs a restart.
         self.assertEqual(
-            {'mode', 'reconcile_interval', 'frr_reconcile_interval',
+            {'mode', 'reconcile_interval', 'announcement_reconcile_interval',
              'removal_hold_time'},
             {opt.name for opt in config.default_opts if opt.mutable})
         self.assertEqual([], [opt.name for opt in config.ovn_opts
@@ -148,6 +153,34 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
              'allowed_pool_prefixes', 'static_gateway_addresses',
              'protected_prefixes'},
             {opt.name for opt in config.edge_opts if opt.mutable})
+
+    def test_default_backends(self):
+        self.assertEqual({'addresses': kernel.Kernel, 'routes': kernel.Kernel,
+                          'announcements': frr.Frr},
+                         config.selected_backends(make_conf([])))
+
+    def test_selected_backends_takes_a_registered_one(self):
+        class Other(base.Backend):
+            name = 'other'
+            kinds = frozenset({'announcements'})
+
+        conf = make_conf_from_text('[edge]\nannouncement_backend = other\n')
+        with mock.patch.dict(backends._REGISTRY, {'other': Other}):
+            self.assertIs(Other,
+                          config.selected_backends(conf)['announcements'])
+
+    def test_selected_backends_rejects(self):
+        for option, name, reason in (
+                ('address_backend', 'nosuch', 'unknown backend "nosuch"'),
+                ('route_backend', 'frr', 'the frr backend has no routes'),
+                ('announcement_backend', 'kernel',
+                 'the kernel backend has no announcements')):
+            with self.subTest(option=option, name=name):
+                conf = make_conf_from_text(
+                    '[edge]\n%s = %s\n' % (option, name))
+                self.assertRaisesRegex(
+                    ValueError, r'^\[edge\] %s: %s$' % (option, reason),
+                    config.selected_backends, conf)
 
     def test_frr_options(self):
         self.assertEqual([('bgp_as', False)],

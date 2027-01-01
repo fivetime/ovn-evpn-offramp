@@ -42,6 +42,13 @@ number of the BGP router in the FRR configuration. The agent runs as root withou
 override file permissions, so root must own the files it reads, such as the
 private key.
 
+The ``[edge]`` options ``address_backend``, ``route_backend`` and
+``announcement_backend`` choose what configures the addresses, the routes and
+the BGP announcements. The defaults, ``kernel``, ``kernel`` and ``frr``, are
+the only choices at present. Changing one needs a restart.
+``announcement_reconcile_interval`` sets how often the announcements are
+checked.
+
 Optionally, copy ``etc/iproute2/rt_protos.d/ovn-evpn-edge.conf`` to
 ``/etc/iproute2/rt_protos.d``. ``ip route`` then shows the protocol number of
 the routes of the agent, 201, as ``ovn-evpn-edge``.
@@ -78,7 +85,7 @@ tools can remove it. The agent puts it back, but not at once:
 
 * ``systemctl reload frr`` and a restart of FRR remove the ``network``
   statements of the agent. They are missing until the next check of FRR, up to
-  ``frr_reconcile_interval`` seconds later.
+  ``announcement_reconcile_interval`` seconds later.
 * Recreating the bridge, for example with ``netplan apply``, removes the
   addresses and routes of the agent. They are missing until the next full run,
   up to ``reconcile_interval`` seconds later.

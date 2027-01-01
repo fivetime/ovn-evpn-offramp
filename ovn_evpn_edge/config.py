@@ -18,6 +18,8 @@ import ipaddress
 
 from oslo_config import cfg
 
+from ovn_evpn_edge import backends
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge import model
 
 CONF = cfg.CONF
@@ -34,12 +36,12 @@ default_opts = [
                min=1,
                mutable=True,
                help='Time (seconds) between full reconciliations.'),
-    cfg.IntOpt('frr_reconcile_interval',
+    cfg.IntOpt('announcement_reconcile_interval',
                default=15,
                min=1,
                mutable=True,
-               help='Time (seconds) between re-sync actions to ensure frr '
-                    'configuration is correct, in case frr is restarted.'),
+               help='Time (seconds) between checks of the BGP announcements, '
+                    'in case the routing daemon is restarted.'),
     cfg.IntOpt('removal_hold_time',
                default=30,
                min=0,
@@ -75,7 +77,21 @@ frr_opts = [
                help='AS number of the BGP router in the FRR configuration.'),
 ]
 
+# The option that names the backend of each kind of object.
+BACKEND_OPTIONS = {'addresses': 'address_backend',
+                   'routes': 'route_backend',
+                   'announcements': 'announcement_backend'}
+
 edge_opts = [
+    cfg.StrOpt('address_backend',
+               default='kernel',
+               help='The backend that configures the gateway addresses.'),
+    cfg.StrOpt('route_backend',
+               default='kernel',
+               help='The backend that configures the tenant routes.'),
+    cfg.StrOpt('announcement_backend',
+               default='frr',
+               help='The backend that configures the BGP announcements.'),
     cfg.ListOpt('external_network_devices',
                 default=[],
                 mutable=True,
@@ -195,6 +211,26 @@ def _parse_static_gateway_addresses(values):
                              'not a host address of its network')
         addresses.append(model.Address(device, iface.compressed))
     return tuple(addresses)
+
+
+def selected_backends(conf):
+    """Return the configured backend class for each kind of object.
+
+    :raises ValueError: naming the option whose backend is not registered or
+                        does not serve the kind.
+    """
+    selected = {}
+    for kind in base.KINDS:
+        option = BACKEND_OPTIONS[kind]
+        try:
+            cls = backends.get_class(conf.edge[option])
+        except ValueError as e:
+            raise ValueError('[edge] %s: %s' % (option, e)) from e
+        if kind not in cls.kinds:
+            raise ValueError('[edge] %s: the %s backend has no %s'
+                             % (option, cls.name, kind))
+        selected[kind] = cls
+    return selected
 
 
 def load_settings(conf):

@@ -22,8 +22,10 @@ import subprocess
 from unittest import mock
 
 from ovn_evpn_edge import agent
+from ovn_evpn_edge import backends as backends_module
 from ovn_evpn_edge.cmd import main
 from ovn_evpn_edge import config
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge.tests.unit import fakes
@@ -93,6 +95,32 @@ class TestRun(MainTestCase):
     def test_missing_bgp_as_returns_2(self):
         self._assert_refused('[frr] bgp_as', bgp_as=None)
 
+    def test_backend_that_cannot_be_used_returns_2(self):
+        self._assert_refused('[edge] address_backend: unknown backend',
+                             address_backend='nosuch')
+        self._assert_refused('[edge] announcement_backend: the kernel',
+                             announcement_backend='kernel')
+
+    def test_bgp_as_is_only_required_by_the_frr_backend(self):
+        class Other(base.Backend):
+            name = 'other'
+            kinds = frozenset({'announcements'})
+
+        self._configure(bgp_as=None, announcement_backend='other')
+        with (mock.patch.dict(backends_module._REGISTRY, {'other': Other}),
+              mock.patch.object(main.agent, 'Agent') as cls):
+            self.assertEqual((0, '', ''), self._main())
+        cls.assert_called_once()
+
+    def test_each_selected_backend_checks_its_configuration_once(self):
+        self._configure()
+        with (mock.patch.object(kernel.Kernel, 'check_config') as kernel_check,
+              mock.patch.object(frr.Frr, 'check_config') as frr_check,
+              mock.patch.object(main.agent, 'Agent')):
+            self.assertEqual((0, '', ''), self._main())
+        kernel_check.assert_called_once()
+        frr_check.assert_called_once()
+
     def test_missing_nb_connection_returns_2(self):
         self._assert_refused('ovn_nb_connection', ovn_nb_connection=None)
 
@@ -160,7 +188,7 @@ class TestRun(MainTestCase):
         self._configure()
         conf = test_config.make_conf(['--config-file', self.path])
         a = agent.Agent(conf)
-        backends = a.reconciler.backends
+        backends = a.targets[0].backends
         self.assertIsInstance(backends['routes'], kernel.Kernel)
         self.assertIs(backends['addresses'], backends['routes'])
         self.assertIsInstance(backends['announcements'], frr.Frr)

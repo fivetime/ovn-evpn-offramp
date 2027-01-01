@@ -22,17 +22,21 @@ import queue
 import threading
 import time
 
-from ovn_evpn_edge import backends as backends_module
 from ovn_evpn_edge import config
 from ovn_evpn_edge import model
 from ovn_evpn_edge import nb as nb_module
 from ovn_evpn_edge import reconciler
-from ovn_evpn_edge import state
+from ovn_evpn_edge import target as target_module
 
 LOG = logging.getLogger(__name__)
 
 # Seconds to wait after a change in the OVN NB database for more of them.
 DEBOUNCE = 1.0
+
+
+def _devices(settings):
+    return (set(settings.external_network_devices.values()) |
+            {address.device for address in settings.static_gateway_addresses})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,7 +45,7 @@ class Options:
 
     enforce: bool
     reconcile_interval: int
-    frr_reconcile_interval: int
+    announcement_reconcile_interval: int
     hold_time: int
     settings: model.Settings
 
@@ -53,40 +57,33 @@ class Options:
         """
         return cls(enforce=conf.mode == 'enforce',
                    reconcile_interval=conf.reconcile_interval,
-                   frr_reconcile_interval=conf.frr_reconcile_interval,
+                   announcement_reconcile_interval=(
+                       conf.announcement_reconcile_interval),
                    hold_time=conf.removal_hold_time,
                    settings=config.load_settings(conf))
 
     @property
     def devices(self):
         """The names of the devices the agent may touch."""
-        return (set(self.settings.external_network_devices.values()) |
-                {address.device for address
-                 in self.settings.static_gateway_addresses})
+        return _devices(self.settings)
 
     @property
     def guard_gap(self):
         """See Reconciler.run(): long enough for a few missed runs."""
         return max(reconciler.GUARD_GAP,
                    3 * max(self.reconcile_interval,
-                           self.frr_reconcile_interval))
-
-
-def _default_backends(conf):
-    """Return the backends by the kinds they serve, one instance each."""
-    instances = [backends_module.get_class(name).from_conf(conf)
-                 for name in ('kernel', 'frr')]
-    return {kind: backend for backend in instances for kind in backend.kinds}
+                           self.announcement_reconcile_interval))
 
 
 class Agent:
     """Reconciles on changes in the OVN NB database and periodically.
 
-    There is one State and one Reconciler for the life of the agent: they
-    know what was added even if it could not be saved.
+    ``targets`` has the one gateway, named "default". It has one State and one
+    Reconciler for the life of the agent: they know what was added even if it
+    could not be saved.
 
     :param nb: the NB client and :param backends: the Backend for each kind,
-               see Reconciler; the real ones by default.
+               see target.build(); the configured ones by default.
     :param now: the wall clock and :param monotonic: the monotonic clock of
                 the reconciler.
     """
@@ -96,16 +93,11 @@ class Agent:
         self.conf = conf
         self.options = Options.load(conf)
         self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
-        self.reconciler = reconciler.Reconciler(
-            _default_backends(conf) if backends is None else backends,
-            state.State.load(conf.state_file), now=now, monotonic=monotonic)
+        self.targets = [target_module.build(
+            'default', conf, self.options.settings, conf.state_file,
+            backends=backends, now=now, monotonic=monotonic)]
         # Held during a reconciliation.
         self._lock = threading.Lock()
-        # The last contents of the OVN NB database seen by this process, and
-        # the NbClient.sync_id() they had if the last full reconciliation
-        # could take them and has completed, otherwise None.
-        self._snapshot = None
-        self._snapshot_sync_id = None
 
         # Requests to the loop. Each is a flag that is set first, and then an
         # item in the queue to wake the loop up. A signal handler may
@@ -116,8 +108,7 @@ class Agent:
         self._changed = False
         self._wakeups = queue.SimpleQueue()
 
-        # Monotonic times for the loop.
-        self._last_full = self._last_frr = -math.inf
+        # Monotonic time for the loop.
         self._change_due = math.inf
 
     # Requests, from any thread or signal handler
@@ -149,23 +140,25 @@ class Agent:
         """
         with self._lock:
             options = self.options
-            sync_id = self._snapshot_sync_id
+            target = self.targets[0]
+            sync_id = target.snapshot_sync_id
             if kinds is None:
-                self._snapshot_sync_id = None
-                sync_id = self._update_snapshot()
+                target.snapshot_sync_id = None
+                sync_id = self._update_snapshot(target)
             nb_synced = sync_id is not None and sync_id == self.nb.sync_id()
             desired = None
-            if self._snapshot is not None:
-                desired = model.compute_desired(self._snapshot,
-                                                options.settings)
-            report = self.reconciler.run(
-                desired, devices=options.devices, nb_synced=nb_synced,
-                enforce=options.enforce, hold_time=options.hold_time,
-                kinds=kinds, guard_gap=options.guard_gap)
-            self._snapshot_sync_id = sync_id
+            if target.snapshot is not None:
+                desired = model.compute_desired(target.snapshot,
+                                                target.settings)
+            report = target.reconciler.run(
+                desired, devices=_devices(target.settings),
+                nb_synced=nb_synced, enforce=options.enforce,
+                hold_time=options.hold_time, kinds=kinds,
+                guard_gap=options.guard_gap)
+            target.snapshot_sync_id = sync_id
             return report
 
-    def _update_snapshot(self):
+    def _update_snapshot(self, target):
         """Take a new snapshot if possible.
 
         :returns: its sync_id, None if there is no new snapshot.
@@ -176,7 +169,7 @@ class Agent:
         if sync_id is None:
             return None
         try:
-            self._snapshot = self.nb.snapshot()
+            target.snapshot = self.nb.snapshot()
         except RuntimeError as e:
             # The connection was lost since we asked.
             LOG.info('keeping the last OVN NB data: %s', e)
@@ -186,11 +179,12 @@ class Agent:
     def _is_reconciled(self):
         """Whether the last full run has used what is in the database now."""
         with self._lock:
-            sync_id = self._snapshot_sync_id
+            target = self.targets[0]
+            sync_id = target.snapshot_sync_id
             if sync_id is None or sync_id != self.nb.sync_id():
                 return False
             try:
-                return self.nb.snapshot() == self._snapshot
+                return self.nb.snapshot() == target.snapshot
             except RuntimeError:
                 return False
 
@@ -207,7 +201,11 @@ class Agent:
             LOG.error('configuration not reloaded, the previous one stays in '
                       'effect: %s: %s', type(e).__name__, e)
             return
-        self.options = options
+        with self._lock:
+            # No reconciliation sees a part of the new options only.
+            self.options = options
+            for target in self.targets:
+                target.settings = options.settings
         LOG.info('configuration reloaded, mode %s',
                  'enforce' if options.enforce else 'observe')
         self._try_reconcile()
@@ -230,9 +228,10 @@ class Agent:
             self.reconcile_once(kinds)
         except Exception:
             LOG.exception('reconciliation failed, trying again later')
-        self._last_frr = time.monotonic()
+        target = self.targets[0]
+        target.last_announcements = time.monotonic()
         if kinds is None:
-            self._last_full = self._last_frr
+            target.last_full = target.last_announcements
 
     def run(self):
         """Work until stop() is called. Can be called once."""
@@ -253,16 +252,19 @@ class Agent:
         now = time.monotonic()
         if self._changed and self._change_due == math.inf:
             self._change_due = now + DEBOUNCE
-        full_due = self._last_full + self.options.reconcile_interval
-        frr_due = self._last_frr + self.options.frr_reconcile_interval
+        target = self.targets[0]
+        full_due = target.last_full + self.options.reconcile_interval
+        announcements_due = (target.last_announcements +
+                             self.options.announcement_reconcile_interval)
         if now >= full_due:
             self._try_reconcile()
         elif now >= self._change_due:
             self._try_reconcile(only_if_changed=True)
-        elif now >= frr_due:
+        elif now >= announcements_due:
             self._try_reconcile(kinds=frozenset({'announcements'}))
         else:
-            self._wait(min(full_due, self._change_due, frr_due) - now)
+            self._wait(min(full_due, self._change_due,
+                           announcements_due) - now)
 
     def _wait(self, timeout):
         try:

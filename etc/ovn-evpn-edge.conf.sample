@@ -19,9 +19,9 @@ mode = observe
 # cause one within about a second in any case.
 reconcile_interval = 60
 
-# Seconds between two checks of the BGP announcements in FRR, which forgets
-# what the agent added when it is restarted.
-frr_reconcile_interval = 15
+# Seconds between two checks of the BGP announcements. FRR forgets what the
+# agent added when it is restarted.
+announcement_reconcile_interval = 15
 
 # Seconds an object of the agent must stay unwanted before it is removed.
 removal_hold_time = 30
@@ -34,7 +34,8 @@ state_file = /var/lib/ovn-evpn-edge/state.json
 [frr]
 # All options of this section need a restart.
 
-# AS number of the BGP router in the FRR configuration. Required.
+# AS number of the BGP router in the FRR configuration. Required if the frr
+# backend is used.
 bgp_as = 64500
 
 
@@ -61,6 +62,19 @@ ovn_nb_ca_cert = /etc/ovn-evpn-edge/ca.crt
 
 
 [edge]
+# Which backend configures what. Available are "kernel", for addresses and
+# routes, and "frr", for announcements. The options of a backend are in the
+# section of its name.
+
+# Backend of the gateway addresses. Needs a restart.
+address_backend = kernel
+
+# Backend of the routes to the tenant networks. Needs a restart.
+route_backend = kernel
+
+# Backend of the BGP announcements. Needs a restart.
+announcement_backend = frr
+
 # The agent only touches the devices named in external_network_devices and
 # static_gateway_addresses; at least one of the two must be set. Lists are
 # separated by commas.

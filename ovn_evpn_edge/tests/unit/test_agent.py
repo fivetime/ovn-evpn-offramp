@@ -47,7 +47,7 @@ def config_text(**options):
     values = {
         'DEFAULT': {'mode': 'enforce', 'state_file': None,
                     'reconcile_interval': None,
-                    'frr_reconcile_interval': None,
+                    'announcement_reconcile_interval': None,
                     'removal_hold_time': None},
         'frr': {'bgp_as': 64500},
         'ovn': {'ovn_nb_connection': 'tcp:127.0.0.1:1',
@@ -56,6 +56,8 @@ def config_text(**options):
         'edge': {'external_network_devices': MAPPING,
                  'public_ipv6_prefixes': TENANT,
                  'static_gateway_addresses': None,
+                 'address_backend': None, 'route_backend': None,
+                 'announcement_backend': None,
                  'protected_prefixes': '10.0.0.0/8, fc00::/7'}}
     lines = []
     for group, defaults in values.items():
@@ -189,13 +191,13 @@ class AgentTestCase(unittest.TestCase):
     def _record_runs(self, a):
         """Return a list that gets, for every run, whether it is partial."""
         runs = []
-        real = a.reconciler.run
+        real = a.targets[0].reconciler.run
 
         def run(*args, **kwargs):
             report = real(*args, **kwargs)
             runs.append(kwargs['kinds'] is not None)
             return report
-        a.reconciler.run = run
+        a.targets[0].reconciler.run = run
         return runs
 
 
@@ -278,7 +280,7 @@ class TestReconcileOnce(AgentTestCase):
 
     def test_announcements_only_after_a_failed_full_run_is_not_synced(self):
         a = self._converged()
-        with mock.patch.object(a.reconciler, 'run',
+        with mock.patch.object(a.targets[0].reconciler, 'run',
                                side_effect=RuntimeError('boom')):
             self.assertRaises(RuntimeError, a.reconcile_once)
         self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
@@ -351,10 +353,10 @@ class TestReconcileOnce(AgentTestCase):
         for options, expected in (
                 ({}, reconciler.GUARD_GAP),
                 ({'reconcile_interval': 300}, 900),
-                ({'frr_reconcile_interval': 400}, 1200)):
+                ({'announcement_reconcile_interval': 400}, 1200)):
             with self.subTest(options=options):
                 a = self._agent(**options)
-                with mock.patch.object(a.reconciler, 'run') as run:
+                with mock.patch.object(a.targets[0].reconciler, 'run') as run:
                     a.reconcile_once()
                 self.assertEqual(expected, run.call_args.kwargs['guard_gap'])
 
@@ -377,7 +379,7 @@ class TestReconcileOnce(AgentTestCase):
             runs.append(threading.current_thread())
             inside.set()
             proceed.wait(5)
-        a.reconciler.run = run
+        a.targets[0].reconciler.run = run
         threads = [threading.Thread(target=a.reconcile_once)
                    for _ in range(2)]
         for thread in threads:
@@ -389,6 +391,24 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual(1, len(runs))
         proceed.set()
         self.assertTrue(wait_for(lambda: len(runs) == 2))
+
+
+class TestTargets(AgentTestCase):
+
+    def test_one_target_with_the_state_file(self):
+        a = self._agent()
+        target, = a.targets
+        self.assertEqual('default', target.name)
+        self.assertEqual(self.state_file, target.state.path)
+        self.assertEqual(a.options.settings, target.settings)
+
+    def test_reload_changes_the_settings_of_the_target(self):
+        a = self._agent()
+        self._configure(public_ipv6_prefixes=NEW_TENANT)
+        a.reload()
+        self.assertEqual(a.options.settings, a.targets[0].settings)
+        self.assertEqual((ipaddress.ip_network(NEW_TENANT),),
+                         a.targets[0].settings.public_ipv6_prefixes)
 
 
 class TestReload(AgentTestCase):
@@ -404,10 +424,11 @@ class TestReload(AgentTestCase):
 
     def test_reload_keeps_state_and_reconciler(self):
         a = self._converged()
-        before = a.reconciler, a.reconciler.state
+        target = a.targets[0]
+        before = target.reconciler, target.reconciler.state
         self._configure(mode='observe')
         a.reload()
-        self.assertEqual(before, (a.reconciler, a.reconciler.state))
+        self.assertEqual(before, (target.reconciler, target.reconciler.state))
         self.assertEqual([], self._writes())
 
     def test_reload_with_bad_config_keeps_old_settings(self):
@@ -424,7 +445,7 @@ class TestReload(AgentTestCase):
         a = self._agent(mode='observe')
         before = a.options
         new = {'mode': 'enforce', 'reconcile_interval': 7,
-               'frr_reconcile_interval': 3, 'removal_hold_time': 1}
+               'announcement_reconcile_interval': 3, 'removal_hold_time': 1}
         for bad in ({'public_ipv6_prefixes': 'garbage'},
                     {'reconcile_interval': 0},
                     {'mode': 'delete-everything'},
@@ -449,7 +470,7 @@ class TestReload(AgentTestCase):
         self.assertEqual(
             (True, 7, 3, 1),
             (a.options.enforce, a.options.reconcile_interval,
-             a.options.frr_reconcile_interval, a.options.hold_time))
+             a.options.announcement_reconcile_interval, a.options.hold_time))
         self._assert_complete()
 
     def test_reload_switches_observe_to_enforce(self):
@@ -468,7 +489,7 @@ class TestReload(AgentTestCase):
             a.reload()
         self.assertEqual(1, len(logs.output), logs.output)
         self.assertIn('state_file', logs.output[0])
-        self.assertEqual(self.state_file, a.reconciler.state.path)
+        self.assertEqual(self.state_file, a.targets[0].reconciler.state.path)
         self.assertFalse(os.path.exists(other))
         self.assertEqual([], self._writes())
 
@@ -559,11 +580,11 @@ class TestLoop(AgentTestCase):
     def test_periodic_run_is_never_skipped(self):
         a, runs = self._stepping()
         self._notify_and_step(a)
-        a._last_full -= a.options.reconcile_interval
+        a.targets[0].last_full -= a.options.reconcile_interval
         a._step()
         self.assertEqual([False], runs)
         # Also when there was a change at the same time.
-        a._last_full -= a.options.reconcile_interval
+        a.targets[0].last_full -= a.options.reconcile_interval
         self._notify_and_step(a)
         self.assertEqual([False, False], runs)
 
@@ -582,8 +603,8 @@ class TestLoop(AgentTestCase):
 
     def test_change_is_not_skipped_after_a_failed_run(self):
         a, runs = self._stepping()
-        a._last_full -= a.options.reconcile_interval
-        with (mock.patch.object(a.reconciler, 'run',
+        a.targets[0].last_full -= a.options.reconcile_interval
+        with (mock.patch.object(a.targets[0].reconciler, 'run',
                                 side_effect=RuntimeError('boom')),
               self.assertLogs('ovn_evpn_edge.agent', 'ERROR')):
             a._step()
@@ -623,7 +644,8 @@ class TestLoop(AgentTestCase):
     def test_periodic_full_and_frr_reconcile(self):
         a = self._agent()
         a.options = dataclasses.replace(
-            a.options, reconcile_interval=0.1, frr_reconcile_interval=0.03)
+            a.options, reconcile_interval=0.1,
+            announcement_reconcile_interval=0.03)
         runs = self._record_runs(a)
         self._start(a)
         self.assertTrue(wait_for(lambda: runs.count(False) >= 3 and
@@ -633,7 +655,8 @@ class TestLoop(AgentTestCase):
     def test_unexpected_exception_does_not_kill_loop(self):
         a = self._agent()
         a.options = dataclasses.replace(a.options, reconcile_interval=0.05)
-        before = a.reconciler, a.reconciler.state
+        target = a.targets[0]
+        before = target.reconciler, target.reconciler.state
         real = self.k.addresses
         self.k.addresses = mock.Mock(
             side_effect=[RuntimeError('boom'), *[real(DEVICE)] * 1000])
@@ -642,7 +665,7 @@ class TestLoop(AgentTestCase):
             self.assertTrue(wait_for(lambda: len(self._writes()) >= 8))
         self.assertIn('Traceback', logs.output[0])
         self.assertIn('boom', logs.output[0])
-        self.assertEqual(before, (a.reconciler, a.reconciler.state))
+        self.assertEqual(before, (target.reconciler, target.reconciler.state))
 
     def test_sighup_sets_flag_and_loop_reloads(self):
         a = self._agent(mode='observe')
