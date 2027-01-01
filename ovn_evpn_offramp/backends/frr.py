@@ -25,6 +25,7 @@ TIMEOUT = 10
 # of vtysh output quoted in an exception
 MAX_DETAIL = 300
 
+_SHOW = 'show running-config'
 _UNICAST = ('address-family ipv4 unicast', 'address-family ipv6 unicast')
 # FRR appends "as-notation" to the line when it is set for the instance;
 # "vrf <name>" or "view <name>" would make it a non-default instance.
@@ -84,6 +85,12 @@ def parse_networks(running_config, bgp_as):
     configuration without the instance.
     """
     return _parse(running_config, bgp_as) or set()
+
+
+def _quote(text):
+    """Return the lines of vtysh output for an exception, in one line."""
+    lines = (line.strip() for line in text.splitlines())
+    return '; '.join(line for line in lines if line)[:MAX_DETAIL]
 
 
 def _run(argv):
@@ -159,7 +166,7 @@ class Frr(base.Backend):
         loading, wrong ``bgp_as``) raises FrrError instead, because
         add_network would create the instance.
         """
-        output = self._vtysh('show running-config')
+        output = self._vtysh(_SHOW)
         networks = _parse(output, self.bgp_as)
         if networks is None:
             detail = '; '.join(_error_lines(output))[:MAX_DETAIL]
@@ -188,7 +195,7 @@ class Frr(base.Backend):
         errors = _error_lines(output)
         if errors:
             raise FrrError('vtysh rejected "%s %s": %s'
-                           % (command, prefix, '; '.join(errors)))
+                           % (command, prefix, _quote(output)))
 
     def _vtysh(self, *commands):
         argv = ['vtysh']
@@ -197,10 +204,11 @@ class Frr(base.Backend):
         try:
             return self._run(argv)
         except subprocess.CalledProcessError as e:
-            # Not all of stdout: a running configuration holds passwords.
-            lines = (e.stderr or '').splitlines()
-            lines += _error_lines(e.output or '')
-            detail = '; '.join(lines)[:MAX_DETAIL]
-            raise FrrError('%s: %s' % (e, detail)) from e
+            output = e.output or ''
+            if commands == (_SHOW,):
+                # A running configuration holds passwords.
+                output = '\n'.join(_error_lines(output))
+            raise FrrError('%s: %s' % (e, _quote(
+                '%s\n%s' % (e.stderr or '', output)))) from e
         except (OSError, subprocess.SubprocessError) as e:
             raise FrrError('cannot run vtysh: %s' % e) from e

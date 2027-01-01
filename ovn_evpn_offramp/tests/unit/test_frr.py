@@ -172,6 +172,23 @@ class FrrTestCase(unittest.TestCase):
         for secret in ('password', 's3cret', 'hunter2'):
             self.assertNotIn(secret, text)
 
+    def test_failed_change_shows_all_that_vtysh_said(self):
+        failure = subprocess.CalledProcessError(
+            1, ['vtysh'], stderr='\nconnection lost\n',
+            output='BGP instance name and AS number mismatch\n'
+                   'BGP instance is already running; AS is 64496\n')
+        f = frr.Frr(AS, run=mock.Mock(side_effect=failure))
+        for change in (f.add_network, f.del_network):
+            with self.assertRaises(frr.FrrError) as error:
+                change('192.0.2.0/24')
+            self.assertIn('connection lost; BGP instance name and AS number '
+                          'mismatch; BGP instance is already running; AS is '
+                          '64496', str(error.exception))
+        failure.output *= 100
+        with self.assertRaises(frr.FrrError) as error:
+            f.add_network('192.0.2.0/24')
+        self.assertLess(len(str(error.exception)), 500)
+
     def test_failure_text_is_truncated(self):
         failure = subprocess.CalledProcessError(
             1, ['vtysh'], output='% x\n' * 1000, stderr='y' * 10000)
@@ -210,7 +227,8 @@ class FrrTestCase(unittest.TestCase):
             error = self.assertRaises(frr.FrrError)
             with error:
                 change('192.0.2.0/24')
-            self.assertIn('% Unknown command: network', str(error.exception))
+            self.assertIn('something; % Unknown command: network',
+                          str(error.exception))
 
     def _rejecting(self, listing):
         """Return an Frr that rejects changes; ``listing`` is what it shows.

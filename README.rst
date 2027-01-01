@@ -113,9 +113,11 @@ one before is not recorded again, so the time shown may be that of an earlier
 run.
 
 If that is right, set ``mode = enforce``. Changes to the configuration are
-applied with ``systemctl reload ovn-evpn-offramp``; if the file is not valid,
-the previous configuration stays in effect and an error is logged. Options that
-the sample marks as such need a restart instead.
+applied with ``systemctl reload ovn-evpn-offramp``. If anything in the file is
+wrong, none of it is: the log has an error, ``reload rejected, previous
+configuration stays in effect``, and the reason. ``systemctl reload`` returns 0
+all the same, as it only sends a signal. Look at the log, and at ``mode`` in the
+``status``. Options that the sample marks as such need a restart instead.
 
 Stopping, restarting, upgrading or reloading the agent never changes the
 kernel or FRR by itself. If it is stopped while it is making changes, it

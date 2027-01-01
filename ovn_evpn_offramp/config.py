@@ -14,10 +14,13 @@
 # limitations under the License.
 """Configuration options and their parsing."""
 
+import contextlib
+import io
 import ipaddress
 
 from oslo_config import cfg
 from oslo_config import types
+from oslo_log import log as logging
 
 from ovn_evpn_offramp import backends
 from ovn_evpn_offramp.backends import base
@@ -159,6 +162,35 @@ def register_opts(conf=None):
 def init(argv, conf=None):
     conf = CONF if conf is None else conf
     conf(args=argv, project='ovn-evpn-offramp')
+
+
+def read_again(conf):
+    """Read the configuration files of conf anew, without changing conf.
+
+    :returns: a ConfigOpts with all options that have been checked to have
+              valid values.
+    :raises Exception: if anything in the files is wrong.
+    """
+    fresh = cfg.ConfigOpts()
+    register_opts(fresh)
+    logging.register_options(fresh)
+    args = []
+    for option in ('config_file', 'config_dir'):
+        for path in conf[option] or ():
+            args += ['--' + option.replace('_', '-'), path]
+    output = io.StringIO()
+    try:
+        # oslo.config prints what is wrong with an option that could also be
+        # given on the command line, and exits.
+        with contextlib.redirect_stderr(output):
+            init(args, fresh)
+    except SystemExit as e:
+        raise ValueError(' '.join(output.getvalue().split())) from e
+    # A value is only checked when it is read.
+    for value in fresh.values():
+        if isinstance(value, cfg.ConfigOpts.GroupAttr):
+            dict(value)
+    return fresh
 
 
 def _entries(values):

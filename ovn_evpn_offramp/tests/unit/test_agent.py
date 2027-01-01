@@ -484,6 +484,42 @@ class TestReload(AgentTestCase):
              a.options.bulk_hold_time, a.options.automatic_removal))
         self._assert_complete()
 
+    def test_rejected_reload_leaves_no_trace(self):
+        a = self._agent(mode='enforce', bulk_removal_hold_time=600)
+        for bad in ({'bulk_removal_hold_time': -5},
+                    {'bulk_removal_hold_time': 1,
+                     'automatic_removal': 'addresses'},
+                    {'bulk_removal_hold_time': 1,
+                     'public_ipv6_prefixes': 'garbage'},
+                    {'bulk_removal_hold_time': 1,
+                     'bgp_as': 'garbage'}):
+            with self.subTest(bad=bad):
+                self._configure(mode='observe', **bad)
+                with self.assertLogs(level='INFO') as logs:
+                    a.reload()
+                self.assertEqual(1, len(logs.output), logs.output)
+                self.assertIn('reload rejected, previous configuration stays '
+                              'in effect: ', logs.output[0])
+                self.assertEqual('enforce', a.conf.mode)
+                self.assertEqual(600, a.conf.bulk_removal_hold_time)
+        # The next one is compared with what is in effect.
+        self._configure(bulk_removal_hold_time=20)
+        with self.assertLogs('oslo_config', 'INFO') as logs:
+            a.reload()
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn('bulk_removal_hold_time changed from [600] to [20]',
+                      logs.output[0])
+
+    def test_reload_checks_the_options_of_the_log(self):
+        a = self._agent()
+        with open(self.path) as f:
+            text = f.read()
+        with open(self.path, 'w') as f:
+            f.write(text.replace('[DEFAULT]', '[DEFAULT]\ndebug = maybe'))
+        with self.assertLogs('ovn_evpn_offramp.agent', 'ERROR') as logs:
+            a.reload()
+        self.assertIn('debug', logs.output[0])
+
     def test_reload_checks_the_kinds_to_remove(self):
         a = self._converged(automatic_removal='routes')
         before = a.options
