@@ -155,7 +155,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 `networks` 项的网段 N,依次过滤:
 
 1. N 是 IPv4 → 跳过(IPv4 租户子网一律不加路由,不读 `snat` 行);
-2. N 不在 `tenant_prefixes` 内 → 跳过;
+2. N 不在 `tenant_prefixes` 内 → 跳过;`tenant_prefixes` 只接受全球单播 IPv6,配置里写了 ULA、链路本地等非全球单播网段会在加载时报错。网关只路由公网 IPv6:租户的 ULA 子网不加路由,彼此重叠与网关无关;
 3. N 与 `protected_prefixes` 或任一地址池前缀重叠 → 跳过并报错;
 4. N 与另一台路由器声明的网段相同或重叠(有争议)→ 谁都不能因此得到新路由,
    报错。但 agent 已经加过的那条路由冻结:原样保留,不删、不改下一跳、不计

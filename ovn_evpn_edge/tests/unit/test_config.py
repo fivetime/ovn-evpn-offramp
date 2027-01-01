@@ -98,6 +98,20 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                 self.assertIn(option, str(ctx.exception))
                 self.assertIn(entry, str(ctx.exception))
 
+        # Tenant routes are for global unicast IPv6 only: unique local,
+        # link-local and multicast ranges are never routed by the gateway.
+        for entry in ('fd00:1::/48', 'fc00::/7', 'fe80::/10', 'ff00::/8',
+                      '::/0'):
+            with self.subTest(entry=entry):
+                conf = make_conf_from_text(
+                    '[edge]\nnetwork_device_mappings = net:br-a\n'
+                    'tenant_prefixes = 2001:db8:2::/48, %s\n' % entry)
+                with self.assertRaises(ValueError) as ctx:
+                    config.load_settings(conf)
+                self.assertIn('tenant_prefixes', str(ctx.exception))
+                self.assertIn(entry, str(ctx.exception))
+                self.assertIn('global unicast', str(ctx.exception))
+
         # One network cannot be attached to two devices.
         conf = make_conf_from_text(
             '[edge]\nnetwork_device_mappings = net:br-a, net:br-b\n')

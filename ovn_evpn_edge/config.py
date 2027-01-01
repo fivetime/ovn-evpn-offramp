@@ -150,6 +150,21 @@ def _parse_prefixes(option, values):
     return tuple(prefixes)
 
 
+# Tenant subnets get a route only when they are global unicast IPv6: unique
+# local (fc00::/7) and other ranges are never routed by the gateway, whoever
+# lists them.
+GLOBAL_UNICAST = ipaddress.ip_network('2000::/3')
+
+
+def _parse_tenant_prefixes(values):
+    prefixes = _parse_prefixes('tenant_prefixes', values)
+    for prefix in prefixes:
+        if prefix.version == 6 and not prefix.subnet_of(GLOBAL_UNICAST):
+            raise _bad_entry('tenant_prefixes', prefix,
+                             'not global unicast IPv6 (%s)' % GLOBAL_UNICAST)
+    return prefixes
+
+
 def _parse_static_pools(values):
     pools = []
     for entry in _entries(values):
@@ -184,8 +199,7 @@ def load_settings(conf):
     edge = conf.edge
     settings = model.Settings(
         mappings=_parse_mappings(edge.network_device_mappings),
-        tenant_prefixes=_parse_prefixes('tenant_prefixes',
-                                        edge.tenant_prefixes),
+        tenant_prefixes=_parse_tenant_prefixes(edge.tenant_prefixes),
         pool_prefixes=_parse_prefixes('pool_prefixes', edge.pool_prefixes),
         protected_prefixes=_parse_prefixes('protected_prefixes',
                                            edge.protected_prefixes),

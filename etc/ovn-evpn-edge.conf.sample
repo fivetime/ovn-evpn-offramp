@@ -69,6 +69,8 @@ network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
 # IPv6 networks that routes to tenant subnets may be added for. Tenants choose
 # their subnets themselves, so list only what is yours to give out. Empty
 # means that no tenant route is added.
+# Only global unicast IPv6 is accepted: unique local (ULA) subnets are
+# never routed, so tenants may overlap them freely.
 tenant_prefixes = 2001:db8:2::/48
 
 # Networks that the address pools must belong to. Empty means that the
