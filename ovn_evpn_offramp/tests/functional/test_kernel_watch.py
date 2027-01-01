@@ -121,8 +121,10 @@ class TestFilter(WatchTestCase):
     def test_address_deleted(self):
         self.sent.settle()
         ip('addr', 'del', V6.cidr, 'dev', DEVICE)
-        # Its connected route goes as well.
-        self.assertIn(BOTH, self.sent.wait(2))
+        # Its connected route goes as well, and may be reported first.
+        self.assertTrue(self.sent.wait(2))
+        time.sleep(0.2)
+        self.assertIn(BOTH, self.sent.wait(0))
         self.sent.settle()
         ip('addr', 'del', V4.cidr, 'dev', DEVICE)
         self.assertTrue(self.sent.wait(2))
@@ -159,7 +161,10 @@ class TestFilter(WatchTestCase):
         # The new device has another index.
         self.sent.settle()
         ip('addr', 'add', V6.cidr, 'dev', DEVICE, 'nodad')
-        self.assertIn(BOTH, self.sent.wait(2))
+        # The route of the prefix may be reported before the address.
+        self.assertTrue(self.sent.wait(2))
+        time.sleep(0.2)
+        self.assertIn(BOTH, self.sent.wait(0))
 
     def test_device_renamed(self):
         ip('link', 'set', DEVICE, 'down')
