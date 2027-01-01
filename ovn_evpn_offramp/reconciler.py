@@ -338,8 +338,9 @@ class Reconciler:
 
         deletable = _deletable(kinds)
         failed_swaps = {}
-        failed = self._add_missing(wanted, actual, enforce, failed_swaps,
-                                   report)
+        gateways = self._pool_gateways(desired)
+        failed = self._add_missing(wanted, actual, enforce, gateways,
+                                   failed_swaps, report)
         if (deletable and desired is not None and nb_synced and
                 self._can_record and not self._has_to_end()):
             unwanted = [(kind, obj) for kind in reversed(base.KINDS)
@@ -357,7 +358,7 @@ class Reconciler:
                         not self._has_to_end()):
                     # What was in the way of an addition may be gone.
                     failed = self._add_missing(wanted, actual, enforce,
-                                               failed_swaps, report)
+                                               gateways, failed_swaps, report)
             else:
                 report.would_delete.extend(
                     _text(obj) for kind, obj in unwanted
@@ -367,6 +368,7 @@ class Reconciler:
                     [(kind, obj) for kind, obj in manual
                      if kind in deletable and not actual.gone(kind, obj)],
                     report)
+        report.held.extend(failed.held)
         report.conflicts.extend(failed.conflicts)
         report.errors.extend(failed.errors)
         if enforce and deletable:
@@ -486,16 +488,55 @@ class Reconciler:
 
     # Adding
 
-    def _add_missing(self, wanted, actual, enforce, failed_swaps, report):
+    @staticmethod
+    def _pool_gateways(desired):
+        """Return the gateway addresses of each pool, by its prefix."""
+        gateways = collections.defaultdict(set)
+        for address in () if desired is None else desired.addresses:
+            pool = ipaddress.ip_interface(address.cidr).network
+            gateways[pool.compressed].add(address)
+        return gateways
+
+    def _lacks_gateway(self, prefix, gateways, actual, enforce):
+        """Whether the gateway address of a pool to announce is not there.
+
+        Traffic would be drawn here that cannot be delivered. That cannot be
+        said of an announcement we own: the address may only be lost for a
+        moment, and it would not be withdrawn for that either.
+        """
+        addresses = gateways.get(prefix)
+        if not addresses or prefix in self.state.announcements:
+            return False
+        for address in addresses:
+            if actual.listed('addresses', address):
+                there = actual.has('addresses', address)
+            else:
+                # A partial run has not looked, or the device is missing.
+                try:
+                    listed = self.backends['addresses'].list(
+                        'addresses', address.device)
+                except base.BackendError:
+                    continue
+                there = address in listed
+            # Without enforce, it has not been tried to add it.
+            if there or not enforce:
+                return False
+        return True
+
+    def _add_missing(self, wanted, actual, enforce, gateways, failed_swaps,
+                     report):
         """Add what is wanted and not there.
 
+        :param gateways: see _pool_gateways().
         :param failed_swaps: see _add_route(); the same dict for all attempts
                              of a run.
-        :returns: a Report with only the conflicts and errors, so that those
-                  of a first attempt can be dropped for those of a second.
+        :returns: a Report with only what is held, the conflicts and the
+                  errors, so that those of a first attempt can be dropped for
+                  those of a second.
         """
         # The other lists are shared with the report.
-        attempt = dataclasses.replace(report, conflicts=[], errors=[])
+        attempt = dataclasses.replace(report, held=[], conflicts=[],
+                                      errors=[])
         for kind in base.KINDS:
             for obj in sorted(wanted[kind], key=repr):
                 if self._has_to_end():
@@ -509,6 +550,11 @@ class Reconciler:
                                     attempt)
                 elif actual.has(kind, obj):
                     continue
+                elif kind == 'announcements' and self._lacks_gateway(
+                        obj, gateways, actual, enforce):
+                    attempt.held.append(
+                        '%s: not announced, its gateway address is missing: '
+                        '%s' % (obj, ', '.join(_texts(gateways[obj]))))
                 elif not enforce:
                     attempt.would_add.append(_text(obj))
                 else:

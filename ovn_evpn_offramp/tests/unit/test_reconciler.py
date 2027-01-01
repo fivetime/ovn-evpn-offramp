@@ -1137,7 +1137,7 @@ class TestReconciler(unittest.TestCase):
         report = self._run()
         self._assert_mentions(DEVICE, report.errors)
         self.assertEqual([], self.k.writes)
-        self.assertEqual(D.announcements, self._owned())
+        self.assertEqual(set(), self._owned())
         self.assertEqual(['announcements'], list(report.actual))
         self.k.fail_devices = set()
         self.assertEqual([], self._run().errors)
@@ -1152,7 +1152,8 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(['kernel: no such device'], report.errors)
         self.assertEqual([], self.k.writes)
         self.assertNotIn('addresses', report.actual)
-        self.assertEqual(D.announcements, self._owned())
+        # A pool is only announced if its address is known to be there.
+        self.assertEqual({N4}, self._owned())
 
     def test_missing_device_keeps_ownership(self):
         self._converge()
@@ -1167,7 +1168,68 @@ class TestReconciler(unittest.TestCase):
         report = self._run()
         self.assertEqual(3, len(report.errors))
         self._assert_mentions(repr(A4), report.errors)
-        self.assertEqual(D.routes | D.announcements, self._owned())
+        self.assertEqual(D.routes, self._owned())
+
+    # Pools without their gateway address
+
+    def _assert_not_announced(self, report, *prefixes):
+        self.assertEqual(len(prefixes), len(report.held))
+        for prefix in prefixes:
+            self._assert_mentions(
+                '%s: not announced, its gateway address is missing' % prefix,
+                report.held)
+            self.assertNotIn(prefix, self.f.all_networks)
+
+    def test_pool_is_not_announced_if_its_address_cannot_be_added(self):
+        # The address is there with another prefix length.
+        foreign = model.Address(DEVICE, nb_fixture.V6GW + '/80')
+        self._use(fakes.FakeKernel({foreign}), fakes.FakeFrr())
+        # Neither by a full run nor by those in between.
+        for t, kinds in ((0, None), (15, ANNOUNCEMENTS), (60, None)):
+            report = self._run(at=t, kinds=kinds)
+            self._assert_not_announced(report, N6)
+            self._assert_mentions(repr(A6), report.held)
+            self.assertEqual({N4, N4B}, self.f.all_networks)
+        self.k.all_addresses.discard(foreign)
+        report = self._run(at=120)
+        self.assertEqual([], report.held + report.errors)
+        self.assertIn(N6, self.st.announcements)
+
+    def test_pool_is_not_announced_if_the_device_is_missing(self):
+        self.k.fail_devices = {DEVICE}
+        for kinds in (None, ANNOUNCEMENTS):
+            self._assert_not_announced(self._run(kinds=kinds),
+                                       *D.announcements)
+        report = self._run(enforce=False)
+        self.assertEqual([], report.would_add + self._writes())
+        self.assertEqual(0, len(self._owned()))
+        self.k.fail_devices = set()
+        self._run()
+        self.assertEqual(8, len(self._owned()))
+
+    def test_partial_run_announces_a_pool_with_its_address(self):
+        self.f.down = True
+        self._run()
+        self.f.down = False
+        self._run(kinds=ANNOUNCEMENTS)
+        self.assertEqual(D.announcements, self.st.announcements)
+
+    def test_announced_pool_stays_without_its_address(self):
+        for owned in (True, False):
+            with self.subTest(owned=owned):
+                self.t = 0
+                self._use(fakes.FakeKernel(),
+                          fakes.FakeFrr(() if owned else D.announcements))
+                self._run()
+                self._clear_writes()
+                self.k.wipe()
+                self.k.fail_writes = {'add_address'}
+                for t in range(0, 1201, 60):
+                    report = self._run(at=t)
+                    self.assertEqual([], report.held + report.refused)
+                self.assertEqual([], self.f.writes)
+                self.assertEqual(D.announcements, self.f.all_networks)
+                self.assertEqual({}, self.st.missing_since)
 
     def test_frr_down_kernel_part_still_reconciled(self):
         self.f.down = True
@@ -1212,6 +1274,7 @@ class TestReconciler(unittest.TestCase):
     # Reporting
 
     def test_announcements_only_run_touches_nothing_else(self):
+        self._use(fakes.FakeKernel(D.addresses), fakes.FakeFrr())
         report = self._run(kinds=ANNOUNCEMENTS)
         self.assertEqual([], self.k.writes)
         self.assertEqual(D.announcements, self._owned())

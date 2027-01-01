@@ -151,7 +151,7 @@ the agent now adds them again every second or two instead of once a minute, and
 identical log lines of consecutive runs are suppressed: find the other program
 and stop it from doing so.
 
-Some deletes are delayed or not done at all:
+Some changes, deletes above all, are delayed or not done at all:
 
 * The gateway address of a pool is only removed after ``removal_hold_time``
   plus ``bulk_removal_hold_time``, which is ten minutes by default. The same
@@ -193,6 +193,9 @@ Some deletes are delayed or not done at all:
   and ``refused`` and ``manual`` are empty in the status. They come back
   afterwards, but only after ``removal_hold_time`` if the gap was so long that
   the waiting times start over, which is three minutes or more.
+* A pool is not announced for the first time while its gateway address is
+  missing and cannot be added, and is listed under ``held``. An announcement
+  that is there already is not withdrawn for that reason.
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named
