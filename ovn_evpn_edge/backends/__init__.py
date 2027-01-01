@@ -11,6 +11,8 @@
 # limitations under the License.
 """The registry of the backends, by name."""
 
+from ovn_evpn_edge.backends import kernel
+
 _REGISTRY = {}
 
 
@@ -32,3 +34,6 @@ def get_class(name):
 def names():
     """Return the names of the registered backends, sorted."""
     return tuple(sorted(_REGISTRY))
+
+
+register(kernel.Kernel)

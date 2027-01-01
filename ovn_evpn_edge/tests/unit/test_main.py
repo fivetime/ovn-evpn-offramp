@@ -24,7 +24,7 @@ from unittest import mock
 from ovn_evpn_edge import agent
 from ovn_evpn_edge.cmd import main
 from ovn_evpn_edge import config
-from ovn_evpn_edge import kernel
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge.tests.unit import nb_fixture
 from ovn_evpn_edge.tests.unit import test_agent
 from ovn_evpn_edge.tests.unit import test_config

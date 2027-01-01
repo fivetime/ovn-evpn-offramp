@@ -20,6 +20,7 @@ import pyroute2
 from pyroute2.netlink.exceptions import NetlinkDecodeError
 from pyroute2.netlink.exceptions import NetlinkError
 
+from ovn_evpn_edge.backends import base
 from ovn_evpn_edge import model
 
 # Protocol number of the routes the agent adds, so that "ip route show proto"
@@ -34,15 +35,15 @@ _ROUTE_TYPES = {1: 'unicast', 6: 'blackhole', 7: 'unreachable',
                 8: 'prohibit'}
 
 
-class KernelError(Exception):
+class KernelError(base.BackendError):
     """The kernel could not be read or changed."""
 
 
-class DeviceNotFound(KernelError):
+class DeviceNotFound(KernelError, base.ScopeNotFound):
     """The device does not exist."""
 
 
-class RouteExists(KernelError):
+class RouteExists(KernelError, base.Conflict):
     """Another route to the destination is in the way."""
 
 
@@ -223,12 +224,40 @@ def _next_hops(message):
     return [(message.get_attr('RTA_OIF'), message.get_attr('RTA_GATEWAY'))]
 
 
-class Kernel:
+def _method(backend, kind, addresses, routes):
+    """Return the method of the backend that serves the kind."""
+    if kind == 'addresses':
+        return getattr(backend, addresses)
+    if kind == 'routes':
+        return getattr(backend, routes)
+    raise ValueError('the kernel backend has no %s' % kind)
+
+
+class Kernel(base.Backend):
     """The addresses and routes of the kernel, one device at a time.
 
     Every method raises KernelError if the kernel cannot do what is asked,
     and its subclass DeviceNotFound if the device does not exist.
     """
+
+    name = 'kernel'
+    kinds = frozenset({'addresses', 'routes'})
+    capabilities = base.Capabilities(replace=frozenset({'routes'}),
+                                     scoped=kinds)
+
+    def list(self, kind, scope):
+        return _method(self, kind, 'addresses', 'routes')(scope)
+
+    def add(self, kind, obj):
+        return _method(self, kind, 'add_address', 'add_route')(obj)
+
+    def replace(self, kind, obj):
+        if kind not in self.capabilities.replace:
+            raise ValueError('the kernel backend cannot replace %s' % kind)
+        return self.replace_route(obj)
+
+    def remove(self, kind, obj):
+        _method(self, kind, 'del_address', 'del_route')(obj)
 
     def addresses(self, device):
         """Return the global addresses of the device."""

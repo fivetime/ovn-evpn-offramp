@@ -24,7 +24,7 @@ import time
 
 from ovn_evpn_edge import config
 from ovn_evpn_edge import frr as frr_module
-from ovn_evpn_edge import kernel as kernel_module
+from ovn_evpn_edge.backends import kernel as kernel_module
 from ovn_evpn_edge import model
 from ovn_evpn_edge import nb as nb_module
 from ovn_evpn_edge import reconciler

@@ -17,11 +17,12 @@ also the refused ones and those that change nothing.
 
 import ipaddress
 
+from ovn_evpn_edge.backends import base
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import frr
-from ovn_evpn_edge import kernel
 
 
-class FakeKernel:
+class FakeKernel(base.Backend):
     """Like kernel.Kernel, on sets of addresses and routes.
 
     ``owned_proto`` holds the routes that carry the protocol number of the
@@ -29,6 +30,14 @@ class FakeKernel:
     ``fail_writes`` raise a plain KernelError. The objects in ``appearing``
     are added by somebody else just before the agent adds them.
     """
+
+    name = kernel.Kernel.name
+    kinds = kernel.Kernel.kinds
+    capabilities = kernel.Kernel.capabilities
+    list = kernel.Kernel.list
+    add = kernel.Kernel.add
+    replace = kernel.Kernel.replace
+    remove = kernel.Kernel.remove
 
     def __init__(self, addresses=(), routes=()):
         self.all_addresses = set(addresses)

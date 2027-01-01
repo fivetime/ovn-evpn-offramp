@@ -38,7 +38,7 @@ import logging
 import time
 
 from ovn_evpn_edge import frr as frr_module
-from ovn_evpn_edge import kernel as kernel_module
+from ovn_evpn_edge.backends import kernel as kernel_module
 
 LOG = logging.getLogger(__name__)
 

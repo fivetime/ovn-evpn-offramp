@@ -15,8 +15,10 @@ from unittest import mock
 
 from ovn_evpn_edge import backends
 from ovn_evpn_edge.backends import base
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import model
 from ovn_evpn_edge.tests.unit import backend_contract
+from ovn_evpn_edge.tests.unit import fakes
 
 
 class _MemoryBackend(base.Backend):
@@ -92,6 +94,32 @@ class MemoryBackendContractTest(backend_contract.BackendContract,
         backend.target[kind].add(obj)
 
 
+class FakeKernelContractTest(backend_contract.BackendContract,
+                             unittest.TestCase):
+
+    samples = {kind: MemoryBackendContractTest.samples[kind]
+               for kind in ('addresses', 'routes')}
+    conflicting = MemoryBackendContractTest.conflicting
+
+    def make_backend(self):
+        self.backend = fakes.FakeKernel()
+        self.backend.fail_devices.add(self.missing_scope)
+        return self.backend
+
+    def make_backend_again(self):
+        again = fakes.FakeKernel()
+        again.all_addresses = self.backend.all_addresses
+        again.all_routes = self.backend.all_routes
+        again.owned_proto = self.backend.owned_proto
+        return again
+
+    def add_foreign(self, backend, kind, obj):
+        if kind == 'addresses':
+            # Like the kernel, which does not tell who added an address.
+            self.skipTest('an address carries no owner')
+        backend.all_routes.add(obj)
+
+
 class TestContractDefaultHooks(unittest.TestCase):
 
     def test_default_hooks_skip(self):
@@ -136,6 +164,24 @@ class TestRegistry(unittest.TestCase):
         for name in ('zulu', 'alpha', 'mike'):
             backends.register(type(name, (base.Backend,), {'name': name}))
         self.assertEqual(('alpha', 'mike', 'zulu'), backends.names())
+
+
+class TestKernelBackend(unittest.TestCase):
+
+    def test_registered(self):
+        self.assertIs(kernel.Kernel, backends.get_class('kernel'))
+
+    def test_errors_are_backend_errors(self):
+        self.assertTrue(issubclass(kernel.KernelError, base.BackendError))
+        self.assertTrue(issubclass(kernel.DeviceNotFound, base.ScopeNotFound))
+        self.assertTrue(issubclass(kernel.RouteExists, base.Conflict))
+
+    def test_kinds_it_does_not_have(self):
+        backend = kernel.Kernel()
+        self.assertRaises(ValueError, backend.list, 'announcements', None)
+        for operation in (backend.add, backend.replace, backend.remove):
+            self.assertRaises(ValueError, operation, 'announcements', None)
+        self.assertRaises(ValueError, backend.replace, 'addresses', None)
 
 
 class TestBackendBase(unittest.TestCase):

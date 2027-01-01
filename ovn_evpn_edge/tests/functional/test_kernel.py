@@ -26,7 +26,7 @@ import pyroute2
 from pyroute2.netlink.exceptions import NetlinkDecodeError
 from pyroute2.netlink.exceptions import NetlinkError
 
-from ovn_evpn_edge import kernel
+from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import model
 
 DEVICE = 'edge0'
