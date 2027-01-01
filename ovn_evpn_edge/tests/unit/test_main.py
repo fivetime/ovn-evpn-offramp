@@ -74,7 +74,7 @@ class TestRun(MainTestCase):
         cls.assert_not_called()
 
     def test_invalid_config_returns_2(self):
-        self._assert_refused('garbage', tenant_prefixes='garbage')
+        self._assert_refused('garbage', routed_ipv6_prefixes='garbage')
         self._assert_refused('mode', mode='delete-everything')
         self._assert_refused('reconcile_interval', reconcile_interval=0)
         self._assert_refused('ovn_nb_connection', ovn_nb_connection='nohost')
@@ -239,7 +239,7 @@ class TestStatus(MainTestCase):
     def test_status_does_not_need_a_valid_agent_configuration(self):
         self._converged()
         self._configure(bgp_as=None, ovn_nb_connection=None,
-                        tenant_prefixes='garbage')
+                        routed_ipv6_prefixes='garbage')
         self.assertEqual(0, self._main('status')[0])
 
     def test_status_without_state_file_returns_1(self):
@@ -361,7 +361,8 @@ class TestSamples(test_agent.AgentTestCase):
         settings = config.load_settings(conf)
         self.assertEqual('observe', conf.mode)
         self.assertTrue(settings.mappings and settings.static_pools and
-                        settings.tenant_prefixes and settings.pool_prefixes and
+                        settings.routed_ipv6_prefixes and
+                        settings.pool_prefixes and
                         settings.protected_prefixes)
         self.assertIn(conf.bgp_as, range(64496, 64512))
 

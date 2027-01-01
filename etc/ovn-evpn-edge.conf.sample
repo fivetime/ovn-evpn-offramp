@@ -66,12 +66,13 @@ ovn_nb_ca_cert = /etc/ovn-evpn-edge/ca.crt
 # in the OVN NB database, and the device of the gateway that is attached to it.
 network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
 
-# IPv6 networks that routes to tenant subnets may be added for. Tenants choose
-# their subnets themselves, so list only what is yours to give out. Empty
-# means that no tenant route is added.
-# Only global unicast IPv6 is accepted: unique local (ULA) subnets are
-# never routed, so tenants may overlap them freely.
-tenant_prefixes = 2001:db8:2::/48
+# Public (global unicast) IPv6 ranges that you hand out to tenants. A tenant
+# subnet gets a route on the gateway only if it lies inside one of them.
+# Tenants choose their subnets themselves, so list only what is yours to give
+# out. IPv4 and unique local (ULA) ranges are rejected: such subnets are
+# never routed, so tenants may overlap them freely. Empty means that no
+# tenant route is added.
+routed_ipv6_prefixes = 2001:db8:2::/48
 
 # Networks that the address pools must belong to. Empty means that the
 # external networks in the OVN NB database are trusted.

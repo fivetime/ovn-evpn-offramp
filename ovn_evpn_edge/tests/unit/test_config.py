@@ -54,7 +54,7 @@ class TestConfig(unittest.TestCase):
         conf = make_conf_from_text("""
 [edge]
 network_device_mappings = neutron-ext:br-ext
-tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
+routed_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
 static_pools = 203.0.113.1/24:br-ext
 protected_prefixes = 10.0.0.0/8, fc00::/7
 """)
@@ -62,7 +62,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         self.assertEqual({'neutron-ext': 'br-ext'}, s.mappings)
         self.assertEqual(
             (ipaddress.ip_network('2001:db8:ef28:2a00:2:2::/96'),),
-            s.tenant_prefixes)
+            s.routed_ipv6_prefixes)
         self.assertEqual((), s.pool_prefixes)
         self.assertEqual((model.Address('br-ext', '203.0.113.1/24'),),
                          s.static_pools)
@@ -81,7 +81,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                 ('network_device_mappings', 'nodevice'),
                 ('network_device_mappings', ':br-ext'),
                 ('network_device_mappings', 'neutron-a:'),
-                ('tenant_prefixes', '2001:db8::/200'),
+                ('routed_ipv6_prefixes', '2001:db8::/200'),
                 ('pool_prefixes', '203.0.113.1/24'),  # host bits set
                 ('protected_prefixes', 'garbage'),
                 ('static_pools', '203.0.113.1/24'),  # device missing
@@ -101,14 +101,14 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         # Tenant routes are for global unicast IPv6 only: unique local,
         # link-local and multicast ranges are never routed by the gateway.
         for entry in ('fd00:1::/48', 'fc00::/7', 'fe80::/10', 'ff00::/8',
-                      '::/0'):
+                      '::/0', '192.0.2.0/24'):
             with self.subTest(entry=entry):
                 conf = make_conf_from_text(
                     '[edge]\nnetwork_device_mappings = net:br-a\n'
-                    'tenant_prefixes = 2001:db8:2::/48, %s\n' % entry)
+                    'routed_ipv6_prefixes = 2001:db8:2::/48, %s\n' % entry)
                 with self.assertRaises(ValueError) as ctx:
                     config.load_settings(conf)
-                self.assertIn('tenant_prefixes', str(ctx.exception))
+                self.assertIn('routed_ipv6_prefixes', str(ctx.exception))
                 self.assertIn(entry, str(ctx.exception))
                 self.assertIn('global unicast', str(ctx.exception))
 
@@ -124,7 +124,8 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
             conf.mode
 
     def test_load_settings_needs_something_to_manage(self):
-        conf = make_conf_from_text('[edge]\ntenant_prefixes = 2001:db8::/48\n')
+        conf = make_conf_from_text(
+            '[edge]\nrouted_ipv6_prefixes = 2001:db8::/48\n')
         self.assertRaisesRegex(
             ValueError, 'network_device_mappings and static_pools',
             config.load_settings, conf)
@@ -138,8 +139,8 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         self.assertEqual([], [opt.name for opt in config.ovn_opts
                               if opt.mutable])
         self.assertEqual(
-            {'network_device_mappings', 'tenant_prefixes', 'pool_prefixes',
-             'static_pools', 'protected_prefixes'},
+            {'network_device_mappings', 'routed_ipv6_prefixes',
+             'pool_prefixes', 'static_pools', 'protected_prefixes'},
             {opt.name for opt in config.edge_opts if opt.mutable})
 
     def test_ovn_option_names(self):

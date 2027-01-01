@@ -42,7 +42,7 @@ class Settings:
     """
 
     mappings: dict[str, str]
-    tenant_prefixes: tuple
+    routed_ipv6_prefixes: tuple
     pool_prefixes: tuple
     protected_prefixes: tuple
     static_pools: tuple[Address, ...]
@@ -190,7 +190,7 @@ def _accept_claims(claims, settings, pools, problems):
         # IPv4 tenant networks are never routed, and that is no problem.
         if network.version == 4:
             continue
-        if not _within(network, settings.tenant_prefixes):
+        if not _within(network, settings.routed_ipv6_prefixes):
             continue
         if _overlapping(network, settings.protected_prefixes):
             problems.add('router %s: tenant network %s overlaps a protected '

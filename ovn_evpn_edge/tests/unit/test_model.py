@@ -80,8 +80,8 @@ class TestComputeDesired(unittest.TestCase):
 
     def test_ipv4_tenant_subnets_never_routed(self):
         # Even when IPv4 networks are listed as tenant prefixes.
-        conf = settings(tenant_prefixes=(
-            nb_fixture.settings().tenant_prefixes +
+        conf = settings(routed_ipv6_prefixes=(
+            nb_fixture.settings().routed_ipv6_prefixes +
             networks('192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')))
         d = compute(conf=conf)
         self.assertEqual({R1, R2}, d.routes)
@@ -109,15 +109,15 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({R2}, d.routes)
         self.assertEqual((), d.problems)
 
-    def test_empty_tenant_prefixes_means_no_tenant_routes(self):
-        d = compute(conf=settings(tenant_prefixes=()))
+    def test_empty_routed_ipv6_prefixes_means_no_tenant_routes(self):
+        d = compute(conf=settings(routed_ipv6_prefixes=()))
         self.assertEqual(frozenset(), d.routes)
         self.assertEqual({A4, A4B, A6}, d.addresses)
         self.assertEqual((), d.problems)
 
     def test_tenant_prefix_overlapping_protected_rejected(self):
-        conf = settings(tenant_prefixes=(
-            nb_fixture.settings().tenant_prefixes + networks('fc00::/7')))
+        conf = settings(routed_ipv6_prefixes=(
+            nb_fixture.settings().routed_ipv6_prefixes + networks('fc00::/7')))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r1-int1',
                          'fd00:1::1/64')
         d = compute(snap, conf)
@@ -127,7 +127,8 @@ class TestComputeDesired(unittest.TestCase):
         self.assertIn('protected', d.problems[0])
 
     def test_tenant_prefix_overlapping_pool_rejected(self):
-        conf = settings(tenant_prefixes=networks('2001:db8:ef28:2a00::/64'))
+        conf = settings(
+            routed_ipv6_prefixes=networks('2001:db8:ef28:2a00::/64'))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r1-int1',
                          '2001:db8:ef28:2a00:2:1:5:1/112')
         d = compute(snap, conf)
@@ -277,8 +278,9 @@ class TestComputeDesired(unittest.TestCase):
         self.assertEqual({R1, R2}, compute(snap).routes)
 
     def test_link_local_ignored(self):
-        conf = settings(tenant_prefixes=(
-            nb_fixture.settings().tenant_prefixes + networks('fe80::/10')))
+        conf = settings(routed_ipv6_prefixes=(
+            nb_fixture.settings().routed_ipv6_prefixes +
+            networks('fe80::/10')))
         snap = edit_port(nb_fixture.real_shape(), 'lrp-r3-int0',
                          'fe80::1/64')
         snap = edit_port(snap, 'lrp-r4-ext', '100.64.2.167/15',

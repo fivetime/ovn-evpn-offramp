@@ -33,7 +33,7 @@ DEVICE = nb_fixture.DEVICE
 D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
 EMPTY = model.Snapshot((), {})
 MAPPING = '%s:%s' % (nb_fixture.EXTERNAL_SWITCH, DEVICE)
-TENANT = ', '.join(map(str, nb_fixture.settings().tenant_prefixes))
+TENANT = ', '.join(map(str, nb_fixture.settings().routed_ipv6_prefixes))
 NEW_TENANT = '2001:db8:5::/48'
 NEW_SUBNET = '2001:db8:5:1::/64'
 
@@ -52,7 +52,7 @@ def config_text(**options):
                 'ovn_nb_private_key': None, 'ovn_nb_certificate': None,
                 'ovn_nb_ca_cert': None},
         'edge': {'network_device_mappings': MAPPING,
-                 'tenant_prefixes': TENANT,
+                 'routed_ipv6_prefixes': TENANT,
                  'static_pools': None,
                  'protected_prefixes': '10.0.0.0/8, fc00::/7'}}
     lines = []
@@ -393,7 +393,7 @@ class TestReload(AgentTestCase):
     def test_reload_picks_up_new_tenant_prefix(self):
         self.nb.snap = with_subnet(self.nb.snap, '2001:db8:5:1::1/64')
         a = self._converged()
-        self._configure(tenant_prefixes='%s, %s' % (TENANT, NEW_TENANT))
+        self._configure(routed_ipv6_prefixes='%s, %s' % (TENANT, NEW_TENANT))
         a.reload()
         self.assertEqual({NEW_SUBNET}, {route.dst for route in
                                         self.k.all_routes - D.routes})
@@ -410,7 +410,7 @@ class TestReload(AgentTestCase):
     def test_reload_with_bad_config_keeps_old_settings(self):
         a = self._converged()
         before = a.reconcile_once()
-        self._configure(tenant_prefixes='garbage')
+        self._configure(routed_ipv6_prefixes='garbage')
         with self.assertLogs('ovn_evpn_edge.agent', 'ERROR') as logs:
             a.reload()
         self.assertIn('garbage', logs.output[0])
@@ -422,7 +422,7 @@ class TestReload(AgentTestCase):
         before = a.options
         new = {'mode': 'enforce', 'reconcile_interval': 7,
                'frr_reconcile_interval': 3, 'removal_hold_time': 1}
-        for bad in ({'tenant_prefixes': 'garbage'},
+        for bad in ({'routed_ipv6_prefixes': 'garbage'},
                     {'reconcile_interval': 0},
                     {'mode': 'delete-everything'},
                     # Nothing left to manage: the agent would not start.
@@ -473,7 +473,7 @@ class TestReload(AgentTestCase):
         # A prefix protected while the NB is away must not be restored.
         a = self._converged()
         self.nb.synced_value = False
-        self._configure(tenant_prefixes='2001:db8:ffff::/48')
+        self._configure(routed_ipv6_prefixes='2001:db8:ffff::/48')
         a.reload()
         self.k.wipe()
         a.reconcile_once()

@@ -79,11 +79,14 @@ edge_opts = [
                 help='List of <network>:<device> entries: the external '
                      'network (name of the Logical_Switch in the OVN NB '
                      'database) and the gateway device attached to it.'),
-    cfg.ListOpt('tenant_prefixes',
+    cfg.ListOpt('routed_ipv6_prefixes',
                 default=[],
                 mutable=True,
-                help='Tenant IPv6 networks that routes may be added for. '
-                     'Empty means no tenant route is added.'),
+                help='Public (global unicast) IPv6 ranges you hand out to '
+                     'tenants: a tenant subnet gets a route on the gateway '
+                     'only if it lies inside one of them. IPv4 and unique '
+                     'local (ULA) ranges are rejected. Empty means no '
+                     'tenant route is added.'),
     cfg.ListOpt('pool_prefixes',
                 default=[],
                 mutable=True,
@@ -156,11 +159,11 @@ def _parse_prefixes(option, values):
 GLOBAL_UNICAST = ipaddress.ip_network('2000::/3')
 
 
-def _parse_tenant_prefixes(values):
-    prefixes = _parse_prefixes('tenant_prefixes', values)
+def _parse_routed_ipv6_prefixes(values):
+    prefixes = _parse_prefixes('routed_ipv6_prefixes', values)
     for prefix in prefixes:
-        if prefix.version == 6 and not prefix.subnet_of(GLOBAL_UNICAST):
-            raise _bad_entry('tenant_prefixes', prefix,
+        if prefix.version != 6 or not prefix.subnet_of(GLOBAL_UNICAST):
+            raise _bad_entry('routed_ipv6_prefixes', prefix,
                              'not global unicast IPv6 (%s)' % GLOBAL_UNICAST)
     return prefixes
 
@@ -199,7 +202,8 @@ def load_settings(conf):
     edge = conf.edge
     settings = model.Settings(
         mappings=_parse_mappings(edge.network_device_mappings),
-        tenant_prefixes=_parse_tenant_prefixes(edge.tenant_prefixes),
+        routed_ipv6_prefixes=_parse_routed_ipv6_prefixes(
+            edge.routed_ipv6_prefixes),
         pool_prefixes=_parse_prefixes('pool_prefixes', edge.pool_prefixes),
         protected_prefixes=_parse_prefixes('protected_prefixes',
                                            edge.protected_prefixes),

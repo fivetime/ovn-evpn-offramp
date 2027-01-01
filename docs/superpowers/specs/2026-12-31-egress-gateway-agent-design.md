@@ -122,7 +122,7 @@ network_device_mappings = neutron-00000000-0000-0000-0000-000000000000:br-ext
 # 允许加路由的租户 IPv6 网段;空 = 不加任何租户路由
 # (租户建子网时网段是自己填的,不设限就能把别人的网段引到自己的路由器;
 #  12-31 核对:现网 Neutron 策略没有限制子网网段,也没有默认子网池)
-tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
+routed_ipv6_prefixes = 2001:db8:ef28:2a00:2:2::/96
 # 允许管理的地址池范围;空 = 信任 NB(外部网络只有管理员能建)
 pool_prefixes =
 # 一台路由器都没有、只发浮动 IP 的地址池,NB 里看不到,在这里写
@@ -155,7 +155,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
 `networks` 项的网段 N,依次过滤:
 
 1. N 是 IPv4 → 跳过(IPv4 租户子网一律不加路由,不读 `snat` 行);
-2. N 不在 `tenant_prefixes` 内 → 跳过;`tenant_prefixes` 只接受全球单播 IPv6,配置里写了 ULA、链路本地等非全球单播网段会在加载时报错。网关只路由公网 IPv6:租户的 ULA 子网不加路由,彼此重叠与网关无关;
+2. N 不在 `routed_ipv6_prefixes` 内 → 跳过;`routed_ipv6_prefixes` 只接受全球单播 IPv6,配置里写了 ULA、链路本地等非全球单播网段会在加载时报错。网关只路由公网 IPv6:租户的 ULA 子网不加路由,彼此重叠与网关无关;
 3. N 与 `protected_prefixes` 或任一地址池前缀重叠 → 跳过并报错;
 4. N 与另一台路由器声明的网段相同或重叠(有争议)→ 谁都不能因此得到新路由,
    报错。但 agent 已经加过的那条路由冻结:原样保留,不删、不改下一跳、不计
