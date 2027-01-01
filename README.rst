@@ -114,7 +114,17 @@ objects, such as the frequent check of the announcements in FRR, follow as
 one before is not recorded again, so the time shown may be that of an earlier
 run.
 
-If that is right, set ``mode = enforce``. Changes to the configuration are
+Before the switch to ``enforce``:
+
+* Compare the prefix lengths of the gateway addresses with those on the
+  device. ``observe`` lists a gateway address under ``would_add`` even if the
+  same address is there with another prefix length. Only ``enforce`` reports
+  the error.
+* Count the routes in the main routing table, with
+  ``ip route show table main | wc -l`` and the same for ``ip -6``. A large one
+  makes the agent slow, see `Operations`_.
+
+If all is right, set ``mode = enforce``. Changes to the configuration are
 applied with ``systemctl reload ovn-evpn-offramp``. If anything in the file is
 wrong, none of it is: the log has an error, ``reload rejected, previous
 configuration stays in effect``, and the reason. ``systemctl reload`` returns 0
@@ -155,10 +165,33 @@ checks it periodically:
   have no gateway until the agent has put them back, in about a second while it
   runs. While it is stopped, they stay gone.
 
-  ``ManageForeignRoutes=no`` in ``networkd.conf`` is the setting that makes
-  networkd keep the routes of others. The addresses need a setting as well;
-  which one works has not been tested. Verify it on the gateway before the
-  addresses are taken out of the netplan configuration.
+  Two settings together keep both: ``ManageForeignRoutes=no`` in the
+  ``[Network]`` section of ``networkd.conf``, and ``KeepConfiguration=static``
+  in the ``[Network]`` section of the ``.network`` file of the bridge. netplan
+  generates that file, so use a drop-in file for it. This is what was measured
+  with systemd 259, for ``netplan apply`` and a restart of networkd:
+
+  ==============================================  =========  ======
+  Setting                                         Addresses  Routes
+  ==============================================  =========  ======
+  default                                         lost       lost
+  ``ManageForeignRoutes=no`` alone                lost       kept
+  ``KeepConfiguration=static`` alone              kept       lost
+  both                                            kept       kept
+  ==============================================  =========  ======
+
+  Together with ``ManageForeignRoutes=no``, ``KeepConfiguration=yes`` or
+  ``critical: true`` in the netplan file keeps both as well. Another version
+  may behave differently, so check it again with the one on the gateway before
+  the addresses are taken out of the netplan file. There is no setting
+  ``ManageForeignAddresses=``.
+* Taking an address out of the netplan file removes it once, even with
+  ``KeepConfiguration=``. The running agent adds it back in about a second and
+  owns it from then on. There is a trap: if networkd is restarted within about
+  a second after the agent has added an IPv6 address, networkd treats that
+  address as foreign. With ``KeepConfiguration=`` the address then survives the
+  removal from the netplan file, and the agent does not own it. Check ``owned``
+  in the ``status`` after that step.
 * If the bridge is deleted and created again, the addresses and routes are back
   about two seconds after it is, or with the next full run, up to
   ``reconcile_interval`` seconds later, should the agent have missed the
@@ -191,10 +224,26 @@ device is not reported. A route with the same metric makes the kernel refuse
 that of the agent. Before the agent changes or deletes a route, it always looks
 again.
 
+With a large main routing table that takes time. Adding and repairing reads the
+table a few times per run, but each route whose next hop changes and each route
+that is removed reads it once more. Nothing else is repaired meanwhile, and the
+announcements are not checked. Measured with FRR 10.7.1:
+
+===========================================  ============  =============
+Routes in the main routing table             5,000         50,000
+===========================================  ============  =============
+Each changed next hop or removed route       about 0.8 s   about 8 s
+A full run with nothing to do                about 1 s     about 11 s
+===========================================  ============  =============
+
+So count the routes in the main routing table before the switch to
+``enforce``.
+
 The agent keeps the routes it lists in memory for a moment. It was measured to
 use 52 MiB with a small main routing table, 94 MiB with 5,000 routes and
-364 MiB with 50,000, and up to 579 MiB after many of these had changed. It does
-not give the memory back when the routes are gone.
+364 MiB with 50,000, and up to 579 MiB after many of these had changed. A later
+measurement gave about 95 MiB with 5,000 routes and 400 MiB with 50,000. It
+does not give the memory back when the routes are gone.
 
 Some changes, deletes above all, are delayed or not done at all:
 
@@ -210,8 +259,9 @@ Some changes, deletes above all, are delayed or not done at all:
   once.
 * An empty or wiped OVN NB database looks as if nothing were wanted any more.
   With the defaults, removals start about 630 seconds after that, with the
-  announcements. Entries under ``refused``, which are errors in the log, are
-  the signal to act on before: raise an alert for them.
+  announcements; in a test the first one came after 632 seconds. Entries under
+  ``refused``, which are errors in the log, are the signal to act on before:
+  raise an alert for them.
 * Only the kinds listed in ``automatic_removal`` are removed, by default all.
   Leave ``addresses`` out, for example, so that the gateway address of a pool
   is never withdrawn without a person. Objects of the other kinds stay until
@@ -257,7 +307,9 @@ The state file decides what may be removed:
   Remove what is not needed any more by hand.
 * The file is saved after each object that the agent adds. Should it be killed
   in the instant between the two, that one address, route or announcement does
-  not belong to it either. It is never removed, and a route shows as a
+  not belong to it either. The instant was measured to be about 3 ms for an
+  address or a route and 25 to 30 ms for an announcement, and at most the one
+  object at hand is concerned. It is never removed, and a route shows as a
   permanent conflict once it should have another next hop. Find the routes with
   ``ip route show proto 201`` and ``ip -6 route show proto 201``, compare them
   with ``owned`` in the status, and delete those that are missing there. For

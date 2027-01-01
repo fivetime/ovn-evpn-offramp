@@ -281,9 +281,25 @@ agent 不加、不归自己、也不删。只是包含 P 的语句(`0.0.0.0/0`�
 - 停止期间"什么都不变"只针对 agent 自己。网桥由 netplan/systemd-networkd 管理时,
   每次 `netplan apply`、每次 systemd-networkd 重启(包括软件包升级引起的)都会把
   networkd 自己没有配置的地址和路由全部清掉,哪怕配置没变,网桥也不会重建。agent
-  在运行时约 1 秒补回;停着时就一直没有。`networkd.conf` 里的
-  `ManageForeignRoutes=no` 是让 networkd 保留外来路由的设置;地址也需要相应的设置,
-  哪一个有效还没有验证。
+  在运行时约 1 秒补回;停着时就一直没有。
+  要两个设置一起用,地址和路由才都保留:`networkd.conf` 的 `[Network]` 段里的 `ManageForeignRoutes=no`,
+  加上该网桥 `.network` 文件 `[Network]` 段里的 `KeepConfiguration=static`(这个文件由
+  netplan 生成,所以要用 drop-in 文件)。下表是在 systemd 259 上对 `netplan apply` 和
+  networkd 重启的实测结果;换了版本可能不同,必须在网关的实际版本上重新验证:
+
+  | 设置 | 地址 | 协议号 201 的路由 |
+  |---|---|---|
+  | 默认 | 丢失 | 丢失 |
+  | 只有 `ManageForeignRoutes=no` | 丢失 | 保留 |
+  | 只有 `KeepConfiguration=static` | 保留 | 丢失 |
+  | `ManageForeignRoutes=no` 加 `KeepConfiguration=static`(或 `yes`,或 netplan 的 `critical: true`) | 保留 | 保留 |
+
+  没有 `ManageForeignAddresses=` 这个设置。
+- 把地址从 netplan 文件里去掉时,即使设了 `KeepConfiguration=`,networkd 也会把它删掉
+  一次;运行中的 agent 约 1 秒后补回,从此归 agent 所有。有一个陷阱:如果 agent 刚加上
+  IPv6 地址、约 1 秒之内 networkd 就重启,networkd 会把这个地址当成外来的。这时有
+  `KeepConfiguration=` 的话,从 netplan 去掉之后地址仍然在,而 agent 并不拥有它。所以
+  做完这一步要检查 `status` 里的 `owned`。
 - FRR 上的 `write memory`(或任何保存运行配置的操作)会把 agent 加的 `network` 也
   写进 frr.conf。FRR 重启后它们从文件里回来;如果这期间 agent 已经撤掉了它,就被
   当成别人的,永不删除。每次这样保存之后,要拿 frr.conf 和 `status` 的 `owned`
@@ -291,10 +307,16 @@ agent 不加、不归自己、也不删。只是包含 P 的语句(`0.0.0.0/0`�
 - FRR 重载(`systemctl reload frr`)或重启后,agent 的宣告全部消失,直到下一次宣告
   核对才补回(最长 `announcement_reconcile_interval`,实测 12.6 秒)。
 - 日志里和上一轮相同的条目不重复记录,所以不能用日志统计补回了多少次。
-- NB 数据库变空或被清空时,按默认值约 630 秒后开始删除。在那之前 `status` 和日志里
-  会出现 `refused`,要对它设告警。
+- NB 数据库变空或被清空时,按默认值约 630 秒后开始删除(实测第一次删除在 632 秒后)。在那
+  之前 `status` 和日志里会出现 `refused`,要对它设告警。
 - 内存:主路由表很小时 52 MiB,5,000 条路由 94 MiB,50,000 条 364 MiB,大量变动之后
-  最高 579 MiB,路由消失后不归还。
+  最高 579 MiB,路由消失后不归还。后来再测:5,000 条约 95 MiB,50,000 条约 400 MiB。
+- 主路由表很大时的耗时(FRR 10.7.1 实测):添加和补回每轮只读几次主表;每条改下一跳的
+  路由、每条要删除的路由各读一次,主表 5,000 条时每条约 0.8 秒,50,000 条时约 8 秒,
+  这期间不做别的补回,也不核对宣告。没有任何改动的全量核对约 1 秒 / 11 秒。切到
+  `enforce` 之前要先数一下主表有多少条路由。
+- 进程被强行杀掉时,"已加上、还没记入状态文件"的时间窗实测:地址或路由约 3 毫秒,
+  宣告 25–30 毫秒;最多只有正在处理的那一个对象失去归属。
 - 状态:`ovn-evpn-offramp status` 打印应有状态、实际状态、差异、上次核对时间;
   同样内容写入状态文件。上次全量核对之后单独做的 FRR 核对显示在 `frr_check`
   下。日志进 journald。
@@ -340,12 +362,16 @@ release notes;对应单测。
 2. 给网关放行 NB relay(GitOps 改 `ovn-nb-relay` 的来源范围和网络策略)。
 3. 网关上以 `observe` 运行。**验收标准:算出的应有状态与现在手工配置一致,
    差异只允许是下面两项已知遗留,以及 IPv6 地址池自己的 `network` 语句(6.3 ④)。**
+   切换之前还要做两件事:比较网关地址的前缀长度(设备上有同一个地址、只是前缀长度
+   不同时,`observe` 仍把它列在 `would_add` 里,到 `enforce` 才报错);数一下主路由表
+   有多少条路由(耗时见 6.5)。
 4. 改为 `enforce`。此时现有对象都已存在,agent 只会加上第 3 步列在 `would_add` 里的
    那条 IPv6 地址池宣告。
 5. 从 netplan 和 frr.conf 里去掉第 2 节那三类内容,让 agent 接管。这一步会
    动网关的网络配置,要选时间窗口并准备回退(恢复原文件)。地址从 netplan 去掉之前,
-   必须先在网关上验证好让 networkd 保留外来地址的设置(见 6.5),否则以后每次
-   `netplan apply` 或 networkd 重启,全部地址池都会短暂没有网关。
+   必须先在网关上设好并验证让 networkd 保留外来地址和路由的两个设置(见 6.5),否则以后每次
+   `netplan apply` 或 networkd 重启,全部地址池都会短暂没有网关。去掉之后检查 `status` 的
+   `owned` 里有没有这些地址。
 
 已知遗留(agent 不会碰,需要人工决定):
 
