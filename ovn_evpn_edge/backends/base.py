@@ -1,0 +1,121 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The interface between the agent and what it configures.
+
+A backend is in charge of one or more kinds of objects on a target. All its
+methods but the notifications of ``watch`` are called from a single thread.
+Every backend has to keep these rules:
+
+* ``add`` and ``remove`` have taken effect when they return; a backend that
+  has to wait for a confirmation waits, and raises if none comes.
+* Objects of somebody else are left alone.
+* Neither ``close``, the end of the process nor a lost connection changes the
+  set of objects on the target.
+* The running configuration of a target is never saved as its startup
+  configuration.
+* Exception messages do not quote the configuration of the target, which may
+  hold secrets.
+"""
+
+import dataclasses
+
+# Additions go in this order, deletions in the reverse order.
+KINDS = ('addresses', 'routes', 'announcements')
+
+
+class BackendError(Exception):
+    """A backend operation failed."""
+
+
+class ScopeNotFound(BackendError):
+    """The device named as the scope does not exist."""
+
+
+class Conflict(BackendError):
+    """A different object of somebody else is in the same place."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Capabilities:
+    """What the agent has to know to treat a backend differently.
+
+    :param replace: the kinds that can be replaced in place.
+    :param scoped: the kinds that are listed per device.
+    :param notifies: whether ``watch`` really sends notifications.
+    """
+
+    replace: frozenset[str] = frozenset()
+    scoped: frozenset[str] = frozenset()
+    notifies: bool = False
+
+
+class Backend:
+    """Base class of the backends."""
+
+    name: str
+    kinds: frozenset[str] = frozenset()
+    capabilities: Capabilities = Capabilities()
+
+    @classmethod
+    def check_config(cls, conf):
+        """Check the configuration of this backend.
+
+        :raises ValueError: if it cannot be used.
+        """
+
+    @classmethod
+    def from_conf(cls, conf):
+        """Return an instance set up from the configuration."""
+        return cls()
+
+    def list(self, kind, scope):
+        """Return the set of objects that exist, never a partial one.
+
+        :param scope: a device name, or None for a kind that is not scoped.
+        :raises ScopeNotFound: if the device does not exist.
+        """
+        raise NotImplementedError
+
+    def add(self, kind, obj):
+        """Add an object.
+
+        :returns: True if this call created it, False if it already existed
+                  exactly like this. A backend that cannot tell returns True.
+        :raises Conflict: if a different object is in the same place.
+        """
+        raise NotImplementedError
+
+    def replace(self, kind, obj):
+        """Replace an object in place, for the kinds that support it.
+
+        :raises Conflict: if the object to replace is somebody else's.
+        """
+        raise NotImplementedError
+
+    def remove(self, kind, obj):
+        """Remove an object; do nothing if it is not there.
+
+        An object that can be told to be somebody else's is left in place
+        without an error.
+        """
+        raise NotImplementedError
+
+    def watch(self, notify, devices):
+        """Start watching the target, if the backend can.
+
+        :param notify: called with the kinds that may have changed, from any
+                       thread.
+        :param devices: returns the device names configured at the moment.
+        """
+
+    def close(self):
+        """Release connections and threads without changing the target."""
