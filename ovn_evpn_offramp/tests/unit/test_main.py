@@ -40,7 +40,8 @@ SAMPLE = os.path.join(ETC, 'ovn-evpn-offramp.conf.sample')
 UNIT = os.path.join(ETC, 'systemd/ovn-evpn-offramp.service')
 
 LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
-         'manual', 'contested', 'conflicts', 'errors', 'problems')
+         'manual', 'contested', 'covered', 'conflicts', 'errors',
+         'problems')
 
 DOCUMENTATION = [ipaddress.ip_network(prefix) for prefix in (
     '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32')]

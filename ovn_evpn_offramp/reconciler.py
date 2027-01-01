@@ -24,7 +24,9 @@ the agent is ever deleted, and only if all of these agree:
 
 An announcement is also unwanted while the operator announces an aggregate of
 its pool, if that aggregate is listed in the configuration. It is then deleted
-under the same conditions as any other object.
+under the same conditions as any other object. It only counts as unwanted for
+as long as every run that looks at the announcements has seen the aggregate,
+also those that do not evaluate the guards.
 
 The operator can exclude kinds from being deleted. What is unwanted of them is
 only reported after the hold time, for a person to remove it. Until it has been
@@ -82,6 +84,7 @@ _LOGGED = {'added': logging.INFO, 'deleted': logging.INFO,
            'would_add': logging.INFO, 'would_delete': logging.INFO,
            'held': logging.INFO, 'refused': logging.ERROR,
            'manual': logging.WARNING, 'contested': logging.WARNING,
+           'covered': logging.INFO,
            'conflicts': logging.WARNING, 'errors': logging.ERROR,
            'problems': logging.WARNING}
 
@@ -96,8 +99,10 @@ class Report:
     parts that were not or could not be listed. ``manual`` has what the agent
     would delete if it were allowed to delete that kind. ``contested`` has the
     routes of the agent that only stay because several routers claim the
-    destination. ``incomplete`` says why the run has not done all it should
-    have, None if it has.
+    destination. ``covered`` has the pools that are not to be announced
+    because the operator announces an aggregate of them; a run that has not
+    listed the announcements does not know of any. ``incomplete`` says why the
+    run has not done all it should have, None if it has.
     """
 
     time: float
@@ -111,6 +116,7 @@ class Report:
     refused: list[str] = dataclasses.field(default_factory=list)
     manual: list[str] = dataclasses.field(default_factory=list)
     contested: list[str] = dataclasses.field(default_factory=list)
+    covered: list[str] = dataclasses.field(default_factory=list)
     conflicts: list[str] = dataclasses.field(default_factory=list)
     errors: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)
@@ -224,6 +230,8 @@ class Reconciler:
         # How far the wall clock was ahead of the monotonic one when the
         # guards were last evaluated by this process.
         self._clock_offset = None
+        # Whether a run of this process was given aggregates.
+        self._had_aggregates = False
         # By the kinds of a partial run, as such a run does not see
         # everything; None for full runs.
         self._logged = {}
@@ -270,7 +278,8 @@ class Reconciler:
         :param aggregates: networks that the operator announces for the pools
                            in them. As long as there is an announcement for
                            exactly one of them that is not ours, those of the
-                           pools in it are not wanted.
+                           pools in it are not wanted. None is ever added for
+                           an aggregate itself.
         :param kinds: the kinds to look at, a set that is not empty; None for
                       all of them. The others are neither added nor deleted.
                       A kind is only deleted if all that are deleted before
@@ -329,6 +338,8 @@ class Reconciler:
                                  'cannot be saved')
         if desired is not None:
             report.problems.extend(desired.problems)
+            report.desired = {kind: _texts(getattr(desired, kind))
+                              for kind in base.KINDS}
 
         actual = self._list_all(devices, kinds, report)
         for kind in base.KINDS:
@@ -336,11 +347,14 @@ class Reconciler:
             if objects is not None:
                 report.actual[kind] = _texts(objects)
         wanted = self._wanted(desired)
-        wanted['announcements'] -= self._covered_by_operator(
-            wanted['announcements'], aggregates, actual, report)
-        if desired is not None:
-            report.desired = {kind: _texts(wanted[kind])
-                              for kind in base.KINDS}
+        covered, not_added = self._left_to_operator(
+            desired, wanted['announcements'], aggregates, actual, enforce,
+            report)
+        wanted['announcements'] -= covered | not_added
+        # Also after a reload that has emptied the list.
+        self._had_aggregates |= bool(aggregates)
+        if self._had_aggregates and 'announcements' in kinds:
+            self._restart_coverage(desired, covered)
         for route in self._contested(desired):
             wanted['routes'].add(route)
             report.contested.append('%s: kept as it is, more than one router '
@@ -472,39 +486,88 @@ class Reconciler:
         route, does not replace that of a pool: the configuration does not
         tell whether it is really announced, and others may prefer a longer
         prefix. Only the operator can say that it does, see
-        _covered_by_operator().
+        _left_to_operator().
         """
         source = self.state if desired is None else desired
         return {kind: set(getattr(source, kind)) for kind in base.KINDS}
 
-    def _covered_by_operator(self, prefixes, aggregates, actual, report):
-        """Return the prefixes that the operator announces as a part of others.
+    def _left_to_operator(self, desired, prefixes, aggregates, actual,
+                          enforce, report):
+        """Find the pools that the agent is not to announce itself.
 
-        An aggregate only counts while there is an announcement for exactly
-        it that is not ours: one of ours is that of a pool, and goes with it.
-        If the announcements could not be listed, nothing is known about any
-        aggregate. Then none counts, which changes nothing, as nothing can be
-        added or deleted; only the hold times start over.
+        An aggregate only covers pools while there is an announcement for
+        exactly it that is not ours: one of ours is that of a pool, and goes
+        with it. The agent never adds one for a listed aggregate, not even if
+        it is a pool as well: the operator's may only be missing for a moment,
+        and could not be told from ours when it is back. For the same reason,
+        one that we own is given up once it is gone.
+
+        If the announcements are not listed, nothing is known about any
+        aggregate. Then no pool is found, which neither adds nor deletes
+        anything; see _restart_coverage() for the hold times.
+
+        :param prefixes: those of the pools, as far as they are known.
+        :returns: the set of prefixes that are covered, and the set of those
+                  that are only not to be added.
         """
         announcements = actual.objects('announcements')
         if announcements is None or not aggregates:
-            return set()
-        owned = self.state.announcements
-        foreign = set(map(ipaddress.ip_network, announcements - owned))
-        ours = set(map(ipaddress.ip_network, announcements & owned))
-        present = []
+            return set(), set()
+        foreign = set(map(ipaddress.ip_network,
+                          announcements - self.state.announcements))
+        # The one that fits best first.
+        present = sorted(foreign.intersection(aggregates),
+                         key=lambda network: -network.prefixlen)
+        covered = set()
+        for prefix in prefixes:
+            for aggregate in present:
+                if _covered(prefix, [aggregate]):
+                    covered.add(prefix)
+                    report.covered.append('%s: covered by %s'
+                                          % (prefix, aggregate))
+                    break
+        not_added = set()
         for aggregate in aggregates:
             if aggregate in foreign:
-                present.append(aggregate)
                 continue
-            report.problems.append(
-                '%s: listed in aggregate_announcements, but %s, so it '
-                'does not cover any pool' % (
-                    aggregate, 'its "network" statement belongs to the agent'
-                    if aggregate in ours else
-                    'it has no "network" statement in the running '
-                    'configuration'))
-        return {prefix for prefix in prefixes if _covered(prefix, present)}
+            text = ('%s: listed in aggregate_announcements, but %%s, so it '
+                    'does not cover any pool' % aggregate)
+            prefix = aggregate.compressed
+            if prefix in announcements:
+                report.problems.append(
+                    text % 'its "network" statement belongs to the agent')
+                continue
+            text %= ('it has no "network" statement in the running '
+                     'configuration')
+            if enforce and prefix in self.state.announcements:
+                LOG.info('%s: gone, and left to the operator from now on, as '
+                         'it is in aggregate_announcements', prefix)
+                self.state.announcements.discard(prefix)
+            not_added.add(prefix)
+            if desired is not None and prefix in desired.announcements and (
+                    prefix not in covered):
+                text += ('; the pool with the same prefix is not announced, '
+                         'as the agent never adds this statement')
+            if desired is None:
+                text += ('; the pools inside it may be unannounced until '
+                         'there is data of the OVN NB database')
+            if not self._can_record:
+                text += ('; the pools inside it may be unannounced until the '
+                         'state file can be saved')
+            report.problems.append(text)
+        return covered, not_added
+
+    def _restart_coverage(self, desired, covered):
+        """Start the hold times over that only run because of an aggregate.
+
+        Only an aggregate that every run has seen counts, also those that do
+        not evaluate the guards. So this applies to all announcements of ours
+        that are not covered now, or may not be, unless they are known to be
+        unwanted anyway. It can only delay a delete.
+        """
+        for prefix in self.state.announcements - covered:
+            if desired is None or prefix in desired.announcements:
+                self.state.missing_since.pop(repr(prefix), None)
 
     def _contested(self, desired):
         """Return the routes we own that lead to a contested destination.

@@ -131,9 +131,11 @@ protected_prefixes = 192.0.2.0/24, 2001:db8:ffff::/48
 # with "network" statements in frr.conf. The agent does not announce a pool
 # that equals or lies inside one of them while the running configuration of
 # FRR has a statement for exactly that prefix that the agent has not added.
-# Without that statement the agent announces the pool, and reports under
-# "problems" that the statement is missing. It never adds or removes the
-# statement itself. What it has announced of such pools before is removed like
+# Without that statement the agent announces the pools inside the prefix, and
+# reports under "problems" that the statement is missing. It never adds the
+# statement itself, so a pool that equals the prefix is not announced then. The
+# statement and what FRR needs to announce it, such as a blackhole route, must
+# be in frr.conf and not only in the running configuration. What it has announced of such pools before is removed like
 # anything else that is not wanted any more, after the hold times above. A
 # default route is rejected. Empty means that every pool is announced.
 # Example:

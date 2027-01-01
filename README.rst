@@ -77,8 +77,13 @@ If you announce an aggregate of several pools yourself, list it in
 The agent then does not announce the pools that equal or lie inside such a
 prefix, as long as the running configuration of FRR has a ``network`` statement
 for exactly that prefix that is not from the agent. A broader statement that is
-not listed makes no difference, and a default route cannot be listed. See
-`Operations`_ for what happens when that changes.
+not listed makes no difference, and a default route cannot be listed.
+
+Before you list an aggregate, put its ``network`` statement and whatever FRR
+needs to really announce it, such as a blackhole route for exactly that prefix,
+into ``frr.conf``, not only into the running configuration. The agent relies on
+that and never adds the statement. See `Operations`_ for what happens when it
+is missing.
 
 Deployment
 ==========
@@ -312,23 +317,38 @@ Some changes, deletes above all, are delayed or not done at all:
   FRR. That is a removal like any other: it waits for ``removal_hold_time``,
   and for ``bulk_removal_hold_time`` as well if it is a bulk one, and is left
   to a person if ``announcements`` is not in ``automatic_removal``. Until then
-  the status lists these pools as not wanted any more.
+  the status lists these pools as not wanted any more. All pools that are in an
+  aggregate are under ``covered``, for the runs that have looked at FRR.
 
-  * The agent never adds or removes the statement of the aggregate. It is
-    yours, and belongs in ``frr.conf``, or it is lost when FRR restarts.
+  * The agent never adds or removes your statement for the aggregate. It must
+    be in ``frr.conf``, or it is lost when FRR restarts.
   * The agent only looks at the statement. Whether FRR really announces the
-    aggregate is for you to check; it may need a route for exactly that prefix,
-    such as a blackhole route.
-  * If the statement is missing, the agent announces the pools itself from the
-    next check of FRR on, and ``problems`` in the status and the log names the
-    aggregate. To remove an aggregate without a gap for the pools inside it,
-    take it out of the list first, reload, and remove the statement when the
-    pools are announced.
-  * If FRR cannot be asked, nothing is announced or withdrawn, and the waiting
-    times of pools in an aggregate start over.
-  * If an aggregate is also a pool that the agent announces, its statement
-    belongs to the agent, even if you enter it again. It then does not count,
-    and ``problems`` says so.
+    aggregate is for you to check.
+  * If the statement is missing, the agent announces the pools inside the
+    aggregate itself from the next check of FRR on, and ``problems`` in the
+    status and the log names the aggregate. There are two exceptions, in which
+    these pools may be unannounced, and ``problems`` says that too: if the
+    agent was restarted and has no data of the OVN NB database yet, until it
+    has; and while the state file cannot be saved.
+  * A pool that equals the aggregate is not announced at all while the
+    statement is missing, as the agent never adds a statement for a listed
+    aggregate.
+  * To remove an aggregate without a gap for the pools inside it, take it out
+    of the list first, reload, and remove the statement when the pools are
+    announced.
+  * The waiting time of a pool starts over whenever a check finds the aggregate
+    missing or cannot ask FRR. That also holds in ``observe`` mode and while
+    the OVN NB database cannot be reached. If FRR cannot be asked, nothing is
+    announced or withdrawn.
+  * If the agent already announces a pool that equals the aggregate, that
+    statement belongs to the agent, even if you enter it again. It covers no
+    other pool, ``problems`` says so, and the agent removes it when the pool is
+    gone. It cannot be handed over to you without a gap. This is the shortest
+    one, usually below ``announcement_reconcile_interval``: put the statement
+    into ``frr.conf``, list the aggregate and reload the agent, in ``enforce``
+    mode. Then enter ``no network`` for it in the running configuration, wait
+    until ``owned`` in the status does not list it any more, and enter the
+    statement again at once.
 
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the

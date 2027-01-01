@@ -33,7 +33,7 @@ _COMMAND = cfg.StrOpt('command', positional=True, required=False,
                            'instead of running it.')
 
 _LISTS = ('added', 'deleted', 'would_add', 'would_delete', 'held', 'refused',
-          'manual', 'contested', 'conflicts', 'errors', 'problems')
+          'manual', 'contested', 'covered', 'conflicts', 'errors', 'problems')
 
 
 def _check_tls_files(ovn):
