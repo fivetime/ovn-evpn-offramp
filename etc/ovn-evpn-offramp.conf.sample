@@ -126,3 +126,16 @@ static_gateway_addresses = 203.0.113.1/24:br-ext
 # ranges of the gateway itself: any address, route or BGP announcement
 # that overlaps them is rejected.
 protected_prefixes = 192.0.2.0/24, 2001:db8:ffff::/48
+
+# Prefixes that you announce yourself, in place of the address pools in them,
+# with "network" statements in frr.conf. The agent does not announce a pool
+# that equals or lies inside one of them while the running configuration of
+# FRR has a statement for exactly that prefix that the agent has not added.
+# Without that statement the agent announces the pool, and reports under
+# "problems" that the statement is missing. It never adds or removes the
+# statement itself. What it has announced of such pools before is removed like
+# anything else that is not wanted any more, after the hold times above. A
+# default route is rejected. Empty means that every pool is announced.
+# Example:
+# aggregate_announcements = 198.51.100.0/24, 2001:db8:1::/48
+aggregate_announcements =

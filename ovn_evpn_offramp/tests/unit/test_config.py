@@ -78,6 +78,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         self.assertEqual((model.Address('br-ext', '203.0.113.1/24'),),
                          s.static_gateway_addresses)
         self.assertEqual(2, len(s.protected_prefixes))
+        self.assertEqual((), s.aggregate_announcements)
 
         # IPv6 static gateway addresses are stored in canonical form.
         s = config.load_settings(make_conf_from_text(
@@ -95,6 +96,11 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
                 ('public_ipv6_prefixes', '2001:db8::/200'),
                 ('allowed_pool_prefixes', '203.0.113.1/24'),  # host bits set
                 ('protected_prefixes', 'garbage'),
+                ('aggregate_announcements', 'garbage'),
+                ('aggregate_announcements', '203.0.113.1/24'),
+                # no aggregates of pools
+                ('aggregate_announcements', '0.0.0.0/0'),
+                ('aggregate_announcements', '::/0'),
                 # device missing
                 ('static_gateway_addresses', '203.0.113.1/24'),
                 ('static_gateway_addresses', '2001:db8::1/96'),
@@ -130,6 +136,17 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
             '[offramp]\nexternal_network_devices = net:br-a, net:br-b\n')
         self.assertRaisesRegex(ValueError, 'net:br-b',
                                config.load_settings, conf)
+
+    def test_aggregate_announcements(self):
+        self.assertEqual([], make_conf([]).offramp.aggregate_announcements)
+        conf = make_conf_from_text(
+            '[offramp]\nexternal_network_devices = net:br-a\n'
+            'aggregate_announcements = 198.51.100.0/24, 2001:DB8:1:0::/48,'
+            '198.51.100.0/24,, 2001:db8:1::/48, 192.0.2.0/25\n')
+        self.assertEqual(
+            ('198.51.100.0/24', '2001:db8:1::/48', '192.0.2.0/25'),
+            tuple(map(str,
+                      config.load_settings(conf).aggregate_announcements)))
 
     def test_mode_choices(self):
         conf = make_conf_from_text('[DEFAULT]\nmode = delete-everything')
@@ -184,7 +201,7 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
         self.assertEqual(
             {'external_network_devices', 'public_ipv6_prefixes',
              'allowed_pool_prefixes', 'static_gateway_addresses',
-             'protected_prefixes'},
+             'protected_prefixes', 'aggregate_announcements'},
             {opt.name for opt in config.offramp_opts if opt.mutable})
 
     def test_default_backends(self):

@@ -46,6 +46,7 @@ class Settings:
     allowed_pool_prefixes: tuple
     protected_prefixes: tuple
     static_gateway_addresses: tuple[Address, ...]
+    aggregate_announcements: tuple = ()
 
 
 @dataclasses.dataclass(frozen=True)

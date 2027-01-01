@@ -69,6 +69,7 @@ def config_text(**options):
                     'static_gateway_addresses': None,
                     'address_backend': None, 'route_backend': None,
                     'announcement_backend': None,
+                    'aggregate_announcements': None,
                     'protected_prefixes': '10.0.0.0/8, fc00::/7'}}
     lines = []
     for group, defaults in values.items():
@@ -515,6 +516,37 @@ class TestReload(AgentTestCase):
         self.assertEqual(1, len(logs.output), logs.output)
         self.assertIn('bulk_removal_hold_time changed from [600] to [20]',
                       logs.output[0])
+
+    def test_reload_with_aggregates(self):
+        a = self._converged()
+        n6, = (prefix for prefix in D.announcements if ':' in prefix)
+        aggregate = '2001:db8:ef28:2a00:2::/80'
+        self.f.all_networks.add(aggregate)
+        a.reconcile_once()
+        before = a.options
+        # All or nothing.
+        self._configure(aggregate_announcements='%s, ::/0' % aggregate,
+                        removal_hold_time=1)
+        with self.assertLogs('ovn_evpn_offramp.agent', 'ERROR') as logs:
+            a.reload()
+        self.assertIn('aggregate_announcements', logs.output[0])
+        self.assertEqual(before, a.options)
+
+        self._configure(aggregate_announcements=aggregate)
+        a.reload()
+        self.assertEqual([], self._writes())
+        self.t += 29
+        a.reconcile_once(ANNOUNCEMENTS)
+        self.assertEqual([], self._writes())
+        self.t += 1
+        a.reconcile_once(ANNOUNCEMENTS)
+        self.assertEqual([('del_network', n6)], self._writes())
+        # And back.
+        self._configure()
+        a.reload()
+        self.assertEqual([('del_network', n6), ('add_network', n6)],
+                         self._writes())
+        self._clear_writes()
 
     def test_reload_keeps_values_from_the_environment(self):
         values = {'OS_DEFAULT__REMOVAL_HOLD_TIME': '300',

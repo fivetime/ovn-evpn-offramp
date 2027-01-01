@@ -22,6 +22,10 @@ the agent is ever deleted, and only if all of these agree:
   time longer than the hold time;
 * what replaces it, if anything does, is installed.
 
+An announcement is also unwanted while the operator announces an aggregate of
+its pool, if that aggregate is listed in the configuration. It is then deleted
+under the same conditions as any other object.
+
 The operator can exclude kinds from being deleted. What is unwanted of them is
 only reported after the hold time, for a person to remove it. Until it has been
 unwanted for the bulk hold time as well, it still counts when the other deletes
@@ -234,8 +238,8 @@ class Reconciler:
         self._should_stop = None
 
     def run(self, desired, *, devices, nb_synced, enforce, hold_time,
-            bulk_hold_time=600, automatic_removal=base.KINDS, kinds=None,
-            guard_gap=GUARD_GAP, should_stop=lambda: False):
+            bulk_hold_time=600, automatic_removal=base.KINDS, aggregates=(),
+            kinds=None, guard_gap=GUARD_GAP, should_stop=lambda: False):
         """Reconcile once and save the state file.
 
         The file is also saved after each object that becomes the agent's.
@@ -263,6 +267,10 @@ class Reconciler:
                                   'manual' and stays, except for a route that
                                   another one to its destination replaces.
                                   Addresses need all other kinds as well.
+        :param aggregates: networks that the operator announces for the pools
+                           in them. As long as there is an announcement for
+                           exactly one of them that is not ours, those of the
+                           pools in it are not wanted.
         :param kinds: the kinds to look at, a set that is not empty; None for
                       all of them. The others are neither added nor deleted.
                       A kind is only deleted if all that are deleted before
@@ -295,12 +303,12 @@ class Reconciler:
                 batches.enter_context(backend.batch())
             return self._run(
                 desired, devices, nb_synced, enforce, hold_time,
-                bulk_hold_time, automatic_removal, kinds, partial, guard_gap,
-                should_stop)
+                bulk_hold_time, automatic_removal, aggregates, kinds, partial,
+                guard_gap, should_stop)
 
     def _run(self, desired, devices, nb_synced, enforce, hold_time,
-             bulk_hold_time, automatic_removal, kinds, partial, guard_gap,
-             should_stop):
+             bulk_hold_time, automatic_removal, aggregates, kinds, partial,
+             guard_gap, should_stop):
         """Do what run() says; partial is None for a full run."""
         self._wrote = False
         self._can_record = True
@@ -321,8 +329,6 @@ class Reconciler:
                                  'cannot be saved')
         if desired is not None:
             report.problems.extend(desired.problems)
-            report.desired = {kind: _texts(getattr(desired, kind))
-                              for kind in base.KINDS}
 
         actual = self._list_all(devices, kinds, report)
         for kind in base.KINDS:
@@ -330,6 +336,11 @@ class Reconciler:
             if objects is not None:
                 report.actual[kind] = _texts(objects)
         wanted = self._wanted(desired)
+        wanted['announcements'] -= self._covered_by_operator(
+            wanted['announcements'], aggregates, actual, report)
+        if desired is not None:
+            report.desired = {kind: _texts(wanted[kind])
+                              for kind in base.KINDS}
         for route in self._contested(desired):
             wanted['routes'].add(route)
             report.contested.append('%s: kept as it is, more than one router '
@@ -455,14 +466,45 @@ class Reconciler:
     def _wanted(self, desired):
         """Return what should be there, as a set for each kind.
 
-        What else is there makes no difference. An announcement of somebody
-        else for exactly the same prefix is there already, so it is neither
-        added nor owned. A broader one, such as that of a default route, does
-        not replace that of a pool: the configuration does not tell whether it
-        is really announced, and others may prefer a longer prefix.
+        What else is there makes no difference here. An announcement of
+        somebody else for exactly the same prefix is there already, so it is
+        neither added nor owned. A broader one, such as that of a default
+        route, does not replace that of a pool: the configuration does not
+        tell whether it is really announced, and others may prefer a longer
+        prefix. Only the operator can say that it does, see
+        _covered_by_operator().
         """
         source = self.state if desired is None else desired
         return {kind: set(getattr(source, kind)) for kind in base.KINDS}
+
+    def _covered_by_operator(self, prefixes, aggregates, actual, report):
+        """Return the prefixes that the operator announces as a part of others.
+
+        An aggregate only counts while there is an announcement for exactly
+        it that is not ours: one of ours is that of a pool, and goes with it.
+        If the announcements could not be listed, nothing is known about any
+        aggregate. Then none counts, which changes nothing, as nothing can be
+        added or deleted; only the hold times start over.
+        """
+        announcements = actual.objects('announcements')
+        if announcements is None or not aggregates:
+            return set()
+        owned = self.state.announcements
+        foreign = set(map(ipaddress.ip_network, announcements - owned))
+        ours = set(map(ipaddress.ip_network, announcements & owned))
+        present = []
+        for aggregate in aggregates:
+            if aggregate in foreign:
+                present.append(aggregate)
+                continue
+            report.problems.append(
+                '%s: listed in aggregate_announcements, but %s, so it '
+                'does not cover any pool' % (
+                    aggregate, 'its "network" statement belongs to the agent'
+                    if aggregate in ours else
+                    'it has no "network" statement in the running '
+                    'configuration'))
+        return {prefix for prefix in prefixes if _covered(prefix, present)}
 
     def _contested(self, desired):
         """Return the routes we own that lead to a contested destination.

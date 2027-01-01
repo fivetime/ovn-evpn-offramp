@@ -148,6 +148,17 @@ offramp_opts = [
                 mutable=True,
                 help='Networks never to be touched (underlay, uplinks). '
                      'Any address or route overlapping them is rejected.'),
+    cfg.ListOpt('aggregate_announcements',
+                default=[],
+                mutable=True,
+                help='Prefixes that you announce yourself, with "network" '
+                     'statements in the FRR configuration, in place of those '
+                     'of the address pools in them. A pool that equals or '
+                     'lies inside one of them is not announced by the agent '
+                     'while there is a statement for exactly that prefix '
+                     'that the agent has not added. The agent never adds or '
+                     'removes the statement itself. A default route is '
+                     'rejected.'),
 ]
 
 
@@ -242,6 +253,15 @@ def _parse_public_ipv6_prefixes(values):
     return prefixes
 
 
+def _parse_aggregate_announcements(values):
+    prefixes = _parse_prefixes('aggregate_announcements', values)
+    for prefix in prefixes:
+        if not prefix.prefixlen:
+            raise _bad_entry('aggregate_announcements', prefix,
+                             'a default route is no aggregate of pools')
+    return tuple(dict.fromkeys(prefixes))
+
+
 def _parse_static_gateway_addresses(values):
     addresses = []
     for entry in _entries(values):
@@ -321,7 +341,9 @@ def load_settings(conf):
         protected_prefixes=_parse_prefixes('protected_prefixes',
                                            offramp.protected_prefixes),
         static_gateway_addresses=_parse_static_gateway_addresses(
-            offramp.static_gateway_addresses))
+            offramp.static_gateway_addresses),
+        aggregate_announcements=_parse_aggregate_announcements(
+            offramp.aggregate_announcements))
     if not (settings.external_network_devices or
             settings.static_gateway_addresses):
         raise ValueError('[offramp] external_network_devices and '

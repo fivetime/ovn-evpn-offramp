@@ -13,6 +13,7 @@
 import contextlib
 import copy
 import dataclasses
+import ipaddress
 import itertools
 import json
 import logging
@@ -42,6 +43,10 @@ AGGREGATE = '2001:db8:ef28:2a00:2::/80'
 BROADER = ({'0.0.0.0/0'}, {'::/0'}, {AGGREGATE},
            {'100.64.0.0/14', '203.0.112.0/23', AGGREGATE},
            {'0.0.0.0/0', '::/0'})
+
+# What is announced by hand today, and broader than that for each pool.
+TODAY = (N4, N4B, AGGREGATE)
+WIDE = ('100.64.0.0/14', '203.0.112.0/23', AGGREGATE)
 
 A4 = model.Address(DEVICE, '100.64.0.1/15')
 A6 = model.Address(DEVICE, nb_fixture.V6GW + '/96')
@@ -123,6 +128,9 @@ class TestReconciler(unittest.TestCase):
         args = {'devices': {DEVICE}, 'nb_synced': True, 'enforce': True,
                 'hold_time': 30}
         args.update(kwargs)
+        if 'aggregates' in args:
+            args['aggregates'] = tuple(map(ipaddress.ip_network,
+                                           args['aggregates']))
         return self.r.run(desired, **args)
 
     def _run_through(self, desired, start, end, **kwargs):
@@ -233,6 +241,224 @@ class TestReconciler(unittest.TestCase):
                 self.f.all_networks.discard(N4)
                 self._run(kinds=ANNOUNCEMENTS)
                 self.assertEqual([('add_network', N4)], self._writes())
+
+    def test_todays_config_with_its_aggregates_needs_no_writes(self):
+        for enforce in (False, True):
+            with self.subTest(enforce=enforce):
+                self._use(*today())
+                for t in (0, 60, 900):
+                    report = self._run(at=t, enforce=enforce,
+                                       aggregates=TODAY)
+                    self.assertEqual([], self._writes())
+                    self.assertEqual(set(), self._owned())
+                    self.assertEqual(
+                        [], report.added + report.deleted +
+                        report.would_add + report.would_delete +
+                        report.held + report.conflicts + report.errors +
+                        report.problems)
+
+    def test_pools_within_a_listed_aggregate_are_not_announced(self):
+        for enforce in (False, True):
+            for aggregates, left in (
+                    (WIDE, set()), (TODAY, set()), ((N6,), {N4, N4B}),
+                    ((AGGREGATE,), {N4, N4B}), (WIDE[:1], {N4B, N6}),
+                    # Smaller than the pool, or next to it.
+                    (('100.64.0.0/16', '100.66.0.0/15'), D.announcements)):
+                with self.subTest(enforce=enforce, aggregates=aggregates):
+                    # The default route covers the tenant routes.
+                    statements = {'::/0', *aggregates}
+                    self._use(fakes.FakeKernel(), fakes.FakeFrr(statements))
+                    report = self._run(enforce=enforce,
+                                       aggregates=aggregates)
+                    self.assertEqual([], report.problems + report.held)
+                    self.assertEqual(sorted(left),
+                                     report.desired['announcements'])
+                    if enforce:
+                        self.assertEqual(left, self.st.announcements)
+                        self.assertEqual(left | statements,
+                                         self.f.all_networks)
+                    else:
+                        self.assertEqual(left, D.announcements &
+                                         set(report.would_add))
+                        self.assertEqual([], self._writes())
+
+    def test_listed_aggregate_without_a_statement_covers_nothing(self):
+        for kinds in (None, ANNOUNCEMENTS):
+            with self.subTest(kinds=kinds):
+                self._use(fakes.FakeKernel(D.addresses, D.routes),
+                          # A broader one that is not listed does not count.
+                          fakes.FakeFrr({'0.0.0.0/0', '::/0', AGGREGATE}))
+                report = self._run(kinds=kinds, aggregates=WIDE[:2])
+                self.assertEqual(D.announcements, self.st.announcements)
+                self.assertEqual(2, len(report.problems))
+                for aggregate in WIDE[:2]:
+                    self._assert_mentions(
+                        aggregate + ': listed in aggregate_announcements, '
+                        'but it has no "network" statement', report.problems)
+
+    def test_missing_aggregate_is_logged_once(self):
+        logging.disable(logging.NOTSET)
+        self._use(fakes.FakeKernel(D.addresses, D.routes),
+                  fakes.FakeFrr({'::/0', N4, N4B, N6}))
+        with self.assertLogs('ovn_evpn_offramp.reconciler') as logs:
+            for t in (0, 60, 120):
+                self._run(at=t, aggregates=(AGGREGATE,))
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn(AGGREGATE, logs.output[0])
+
+    def test_own_statement_for_an_aggregate_covers_nothing(self):
+        # Both pools and aggregates; the first contains the second.
+        inner = '2001:db8:ef28:2a00:2:1:8000:0/97'
+        self.f.all_networks.add('::/0')
+        desired = dataclasses.replace(
+            D, announcements=D.announcements | {inner})
+        for t in range(0, 901, 60):
+            report = self._run(desired, at=t, aggregates=(N6,))
+            self.assertEqual([], report.held + report.refused)
+            self.assertEqual(1, len(report.problems))
+        self.assertEqual(desired.announcements, self.st.announcements)
+        self.assertEqual(desired.announcements | {'::/0'},
+                         self.f.all_networks)
+        self.assertIn('belongs to the agent', report.problems[0])
+
+    def test_own_announcement_goes_when_an_aggregate_appears(self):
+        self._converge()
+        self._run(at=90, aggregates=(AGGREGATE,))
+        self.f.all_networks.add(AGGREGATE)
+        report = self._run(at=100, aggregates=(AGGREGATE,))
+        self.assertEqual(1, len(report.held))
+        self.assertIn(N6, report.held[0])
+        self._run(at=129, kinds=ANNOUNCEMENTS, aggregates=(AGGREGATE,))
+        # A run for the kernel neither deletes it nor restarts the timer.
+        self._run(at=130, kinds=DEVICE_KINDS, aggregates=(AGGREGATE,))
+        self.assertEqual([], self._writes())
+        report = self._run(at=130, kinds=ANNOUNCEMENTS,
+                           aggregates=(AGGREGATE,))
+        self.assertEqual([('del_network', N6)], self._writes())
+        self.assertEqual([N6], report.deleted)
+        self.assertEqual({N4, N4B}, self.st.announcements)
+
+    def test_covered_announcements_go_through_the_bulk_guard(self):
+        self._converge()
+        self.f.all_networks |= set(WIDE)
+        report = self._run_through(D, 0, 629, aggregates=WIDE)
+        self.assertEqual(3, len(report.refused))
+        self.assertEqual([], self._writes())
+        report = self._run(at=630, aggregates=WIDE)
+        self.assertEqual(sorted(D.announcements), report.deleted)
+        self.assertEqual(set(WIDE), self.f.all_networks)
+        self.assertEqual(D.addresses | D.routes, self._owned())
+
+    def test_covered_announcement_still_there_after_its_removal(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        self._run(at=0, aggregates=(AGGREGATE,))
+        with mock.patch.object(self.f, 'del_network'):
+            report = self._run(at=30, aggregates=(AGGREGATE,))
+        self._assert_mentions('still present after delete', report.errors)
+        self.assertIn(N6, self.st.announcements)
+
+    def test_covered_announcement_is_left_to_a_person(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        args = {'aggregates': (AGGREGATE,), 'automatic_removal': ('routes',)}
+        report = self._run_through(D, 0, 1200, **args)
+        self.assertEqual([], self._writes())
+        self.assertEqual(1, len(report.manual))
+        self.assertIn(N6, report.manual[0])
+        self.assertIn(N6, self.st.announcements)
+
+    def test_observe_reports_an_own_announcement_that_is_covered(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        report = self._run(enforce=False, aggregates=(AGGREGATE,))
+        self.assertEqual(([N6], []), (report.would_delete, report.would_add))
+        self.assertEqual([], self._writes())
+
+    def test_pool_is_announced_when_its_aggregate_disappears(self):
+        self._use(*today())
+        self._run(at=0, aggregates=TODAY)
+        self.f.all_networks.discard(AGGREGATE)
+        report = self._run(at=15, kinds=ANNOUNCEMENTS, aggregates=TODAY)
+        self.assertEqual([('add_network', N6)], self._writes())
+        self.assertEqual({N6}, self._owned())
+        self._assert_mentions(AGGREGATE, report.problems)
+
+    def test_hold_time_starts_over_when_an_aggregate_was_gone(self):
+        self._converge()
+        self.f.all_networks.add(AGGREGATE)
+        self._run(at=0, aggregates=(AGGREGATE,))
+        self.f.all_networks.discard(AGGREGATE)
+        self._run(at=15, aggregates=(AGGREGATE,))
+        self.assertEqual({}, self.st.missing_since)
+        self.f.all_networks.add(AGGREGATE)
+        self._run(at=30, aggregates=(AGGREGATE,))
+        self._run(at=59, aggregates=(AGGREGATE,))
+        self.assertEqual([], self._writes())
+        self._run(at=60, aggregates=(AGGREGATE,))
+        self.assertEqual([('del_network', N6)], self._writes())
+
+    def test_uncovered_pool_without_its_gateway_is_not_announced(self):
+        self._use(fakes.FakeKernel(D.addresses - {A6}, D.routes),
+                  fakes.FakeFrr({N4, N4B}))
+        self.k.fail_writes = {'add_address'}
+        report = self._run(aggregates=(AGGREGATE,))
+        self.assertEqual([], self.f.writes)
+        self._assert_mentions(N6, report.held)
+        # Covered, there is nothing to hold.
+        self.f.all_networks.add(AGGREGATE)
+        report = self._run(aggregates=(AGGREGATE,))
+        self.assertEqual([], self.f.writes + report.held)
+
+    def test_nothing_is_concluded_about_aggregates_without_a_listing(self):
+        for covered in (False, True):
+            with self.subTest(covered=covered):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self.t = 0
+                self._converge()
+                if covered:
+                    self.f.all_networks.add(AGGREGATE)
+                self._run(at=0, aggregates=(AGGREGATE,))
+                self.f.down = True
+                for t in range(15, 901, 15):
+                    report = self._run(at=t, aggregates=(AGGREGATE,),
+                                       kinds=ANNOUNCEMENTS)
+                    self.assertEqual([], report.problems + report.refused +
+                                     report.held)
+                    self.assertEqual(1, len(report.errors))
+                self.assertEqual([], self._writes())
+                self.assertIn(N6, self.st.announcements)
+                # The outage does not count as time of being covered.
+                self.f.down = False
+                self._run(at=915, aggregates=(AGGREGATE,))
+                self._run(at=944, aggregates=(AGGREGATE,))
+                self.assertEqual([], self._writes())
+                self._run(at=945, aggregates=(AGGREGATE,))
+                self.assertEqual([('del_network', N6)] if covered else [],
+                                 self._writes())
+
+    def test_covered_announcement_is_not_restored(self):
+        self._converge()
+        self.f.all_networks = set(WIDE)
+        self._restart()
+        self._run(None, nb_synced=False, aggregates=WIDE)
+        self.assertEqual([], self._writes())
+        # The statement is gone: now it is.
+        self.f.all_networks.discard(AGGREGATE)
+        self._run(None, nb_synced=False, aggregates=WIDE)
+        self.assertEqual([('add_network', N6)], self._writes())
+
+    def test_report_of_uncovered_routes_does_not_depend_on_the_list(self):
+        for aggregates in ((), (AGGREGATE,)):
+            for networks, count in (({N4, N4B, AGGREGATE}, 0),
+                                    ({N4, N4B}, 2)):
+                with self.subTest(aggregates=aggregates, networks=networks):
+                    self._use(fakes.FakeKernel(D.addresses, D.routes),
+                              fakes.FakeFrr(networks))
+                    report = self._run(aggregates=aggregates)
+                    self.assertEqual(count, len(
+                        [problem for problem in report.problems
+                         if 'no BGP announcement covers' in problem]))
 
     def test_foreign_statement_for_the_same_prefix_wins(self):
         self._use(fakes.FakeKernel(), fakes.FakeFrr({N4, N6}))

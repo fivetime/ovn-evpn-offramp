@@ -68,6 +68,18 @@ described in the sample ``etc/ovn-evpn-offramp.conf.sample``. It starts in
 ``observe`` mode, which only reports the changes it would make, until ``mode``
 is set to ``enforce``.
 
+The agent announces every address pool by a ``network`` statement of its own.
+If you announce an aggregate of several pools yourself, list it in
+``[offramp] aggregate_announcements``, for example::
+
+    aggregate_announcements = 198.51.100.0/24, 2001:db8:1::/48
+
+The agent then does not announce the pools that equal or lie inside such a
+prefix, as long as the running configuration of FRR has a ``network`` statement
+for exactly that prefix that is not from the agent. A broader statement that is
+not listed makes no difference, and a default route cannot be listed. See
+`Operations`_ for what happens when that changes.
+
 Deployment
 ==========
 
@@ -295,6 +307,29 @@ Some changes, deletes above all, are delayed or not done at all:
 * A pool is not announced for the first time while its gateway address is
   missing and cannot be added, and is listed under ``held``. An announcement
   that is there already is not withdrawn for that reason.
+* Listing an aggregate in ``aggregate_announcements`` withdraws what the agent
+  has announced of the pools in it, once the aggregate has its statement in
+  FRR. That is a removal like any other: it waits for ``removal_hold_time``,
+  and for ``bulk_removal_hold_time`` as well if it is a bulk one, and is left
+  to a person if ``announcements`` is not in ``automatic_removal``. Until then
+  the status lists these pools as not wanted any more.
+
+  * The agent never adds or removes the statement of the aggregate. It is
+    yours, and belongs in ``frr.conf``, or it is lost when FRR restarts.
+  * The agent only looks at the statement. Whether FRR really announces the
+    aggregate is for you to check; it may need a route for exactly that prefix,
+    such as a blackhole route.
+  * If the statement is missing, the agent announces the pools itself from the
+    next check of FRR on, and ``problems`` in the status and the log names the
+    aggregate. To remove an aggregate without a gap for the pools inside it,
+    take it out of the list first, reload, and remove the statement when the
+    pools are announced.
+  * If FRR cannot be asked, nothing is announced or withdrawn, and the waiting
+    times of pools in an aggregate start over.
+  * If an aggregate is also a pool that the agent announces, its statement
+    belongs to the agent, even if you enter it again. It then does not count,
+    and ``problems`` says so.
+
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named

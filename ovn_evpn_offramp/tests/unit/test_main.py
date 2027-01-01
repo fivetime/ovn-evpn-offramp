@@ -121,6 +121,13 @@ class TestRun(MainTestCase):
         self._assert_refused('[offramp] announcement_backend: the kernel',
                              announcement_backend='kernel')
 
+    def test_default_route_as_aggregate_returns_2(self):
+        for entry in ('0.0.0.0/0', '::/0'):
+            with self.subTest(entry=entry):
+                self._assert_refused(
+                    'invalid entry "%s" in [offramp] aggregate_announcements'
+                    % entry, aggregate_announcements=entry)
+
     def test_backend_that_does_not_list_per_device_returns_2(self):
         class Unscoped(base.Backend):
             name = 'unscoped'

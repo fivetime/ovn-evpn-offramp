@@ -181,8 +181,9 @@ class Agent:
                 nb_synced=nb_synced, enforce=options.enforce,
                 hold_time=options.hold_time,
                 bulk_hold_time=options.bulk_hold_time,
-                automatic_removal=options.automatic_removal, kinds=kinds,
-                guard_gap=options.guard_gap,
+                automatic_removal=options.automatic_removal,
+                aggregates=target.settings.aggregate_announcements,
+                kinds=kinds, guard_gap=options.guard_gap,
                 should_stop=lambda: self.pending.stopping)
             target.snapshot_sync_id = sync_id
             return report
