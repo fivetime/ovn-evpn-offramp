@@ -11,6 +11,7 @@
 # limitations under the License.
 """The registry of the backends, by name."""
 
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge.backends import kernel
 
 _REGISTRY = {}
@@ -37,3 +38,4 @@ def names():
 
 
 register(kernel.Kernel)
+register(frr.Frr)

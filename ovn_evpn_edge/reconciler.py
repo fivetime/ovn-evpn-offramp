@@ -33,11 +33,12 @@ but are moved along when the wall clock is set.
 
 import collections
 import dataclasses
+import functools
 import ipaddress
 import logging
 import time
 
-from ovn_evpn_edge import frr as frr_module
+from ovn_evpn_edge.backends import frr as frr_module
 from ovn_evpn_edge.backends import kernel as kernel_module
 
 LOG = logging.getLogger(__name__)
@@ -348,7 +349,7 @@ class Reconciler:
                     attempt.would_add.append(_text(obj))
                 else:
                     add = (self.kernel.add_address if kind == 'addresses'
-                           else self.frr.add_network)
+                           else functools.partial(self.frr.add, kind))
                     self._add(add, kind, obj, actual, attempt)
         return attempt
 
@@ -389,8 +390,7 @@ class Reconciler:
         :returns: whether the object is there now.
         """
         try:
-            # FRR does not tell whether the prefix was announced already.
-            created = add(obj) or kind == 'announcements'
+            created = add(obj)
         except kernel_module.RouteExists as e:
             report.conflicts.append('%s: %s' % (_text(obj), e))
             return False

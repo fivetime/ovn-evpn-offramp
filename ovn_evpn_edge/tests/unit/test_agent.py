@@ -44,10 +44,11 @@ def config_text(**options):
     None leaves an option out.
     """
     values = {
-        'DEFAULT': {'mode': 'enforce', 'bgp_as': 64500, 'state_file': None,
+        'DEFAULT': {'mode': 'enforce', 'state_file': None,
                     'reconcile_interval': None,
                     'frr_reconcile_interval': None,
                     'removal_hold_time': None},
+        'frr': {'bgp_as': 64500},
         'ovn': {'ovn_nb_connection': 'tcp:127.0.0.1:1',
                 'ovn_nb_private_key': None, 'ovn_nb_certificate': None,
                 'ovn_nb_ca_cert': None},

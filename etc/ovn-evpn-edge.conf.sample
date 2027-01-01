@@ -26,13 +26,16 @@ frr_reconcile_interval = 15
 # Seconds an object of the agent must stay unwanted before it is removed.
 removal_hold_time = 30
 
-# AS number of the BGP router in the FRR configuration. Required, needs a
-# restart.
-bgp_as = 64500
-
 # File recording what the agent has added; only that is ever removed. Without
 # it nothing is. Needs a restart.
 state_file = /var/lib/ovn-evpn-edge/state.json
+
+
+[frr]
+# All options of this section need a restart.
+
+# AS number of the BGP router in the FRR configuration. Required.
+bgp_as = 64500
 
 
 [ovn]

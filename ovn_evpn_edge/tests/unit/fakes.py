@@ -18,8 +18,8 @@ also the refused ones and those that change nothing.
 import ipaddress
 
 from ovn_evpn_edge.backends import base
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge.backends import kernel
-from ovn_evpn_edge import frr
 
 
 class FakeKernel(base.Backend):
@@ -137,8 +137,16 @@ class FakeKernel(base.Backend):
             self.all_routes.discard(route)
 
 
-class FakeFrr:
+class FakeFrr(base.Backend):
     """Like frr.Frr, on a set of prefixes. ``down`` fails every method."""
+
+    name = frr.Frr.name
+    kinds = frr.Frr.kinds
+    capabilities = frr.Frr.capabilities
+    list = frr.Frr.list
+    add = frr.Frr.add
+    replace = frr.Frr.replace
+    remove = frr.Frr.remove
 
     def __init__(self, networks=()):
         self.all_networks = set(networks)

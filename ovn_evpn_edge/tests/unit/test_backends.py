@@ -15,10 +15,12 @@ from unittest import mock
 
 from ovn_evpn_edge import backends
 from ovn_evpn_edge.backends import base
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge.backends import kernel
 from ovn_evpn_edge import model
 from ovn_evpn_edge.tests.unit import backend_contract
 from ovn_evpn_edge.tests.unit import fakes
+from ovn_evpn_edge.tests.unit import test_config
 
 
 class _MemoryBackend(base.Backend):
@@ -120,6 +122,72 @@ class FakeKernelContractTest(backend_contract.BackendContract,
         backend.all_routes.add(obj)
 
 
+class _Vtysh:
+    """A vtysh that only knows the running configuration of one BGP router."""
+
+    def __init__(self, bgp_as):
+        self.bgp_as = bgp_as
+        self.running_config = (
+            'router bgp %d\n'
+            ' address-family ipv4 unicast\n'
+            ' exit-address-family\n'
+            ' address-family ipv6 unicast\n'
+            ' exit-address-family\n'
+            'exit\n' % bgp_as)
+
+    def __call__(self, argv):
+        commands = argv[2::2]
+        if commands == ['show running-config']:
+            return self.running_config
+        terminal, router, family, command = commands
+        assert (terminal, router) == ('configure terminal',
+                                      'router bgp %d' % self.bgp_as)
+        head = ' %s\n' % family
+        if command.startswith('no '):
+            self.running_config = self.running_config.replace(
+                '  %s\n' % command[3:], '')
+        elif '  %s\n' % command not in self.running_config:
+            self.running_config = self.running_config.replace(
+                head, '%s  %s\n' % (head, command))
+        return ''
+
+
+class FrrContractTest(backend_contract.BackendContract, unittest.TestCase):
+
+    samples = {'announcements': ('192.0.2.0/24', '2001:db8:1::/64')}
+    # The network statement carries no owner.
+    tells_created = False
+
+    def make_backend(self):
+        self.vtysh = _Vtysh(64500)
+        return frr.Frr(64500, run=self.vtysh)
+
+    def make_backend_again(self):
+        return frr.Frr(64500, run=self.vtysh)
+
+    def add_foreign(self, backend, kind, obj):
+        self.skipTest('FRR does not tell who added a network statement')
+
+
+class FakeFrrContractTest(backend_contract.BackendContract,
+                          unittest.TestCase):
+
+    samples = FrrContractTest.samples
+    tells_created = False
+
+    def make_backend(self):
+        self.backend = fakes.FakeFrr()
+        return self.backend
+
+    def make_backend_again(self):
+        again = fakes.FakeFrr()
+        again.all_networks = self.backend.all_networks
+        return again
+
+    def add_foreign(self, backend, kind, obj):
+        self.skipTest('FRR does not tell who added a network statement')
+
+
 class TestContractDefaultHooks(unittest.TestCase):
 
     def test_default_hooks_skip(self):
@@ -182,6 +250,38 @@ class TestKernelBackend(unittest.TestCase):
         for operation in (backend.add, backend.replace, backend.remove):
             self.assertRaises(ValueError, operation, 'announcements', None)
         self.assertRaises(ValueError, backend.replace, 'addresses', None)
+
+
+class TestFrrBackend(unittest.TestCase):
+
+    def test_registered(self):
+        self.assertIs(frr.Frr, backends.get_class('frr'))
+
+    def test_errors_are_backend_errors(self):
+        self.assertTrue(issubclass(frr.FrrError, base.BackendError))
+
+    def test_attributes(self):
+        self.assertEqual('frr', frr.Frr.name)
+        self.assertEqual({'announcements'}, frr.Frr.kinds)
+        self.assertEqual(base.Capabilities(), frr.Frr.capabilities)
+
+    def test_kinds_it_does_not_have(self):
+        run = mock.Mock()
+        backend = frr.Frr(64500, run=run)
+        self.assertRaises(ValueError, backend.list, 'routes', None)
+        for operation in (backend.add, backend.replace, backend.remove):
+            self.assertRaises(ValueError, operation, 'routes', None)
+        self.assertRaises(ValueError, backend.replace, 'announcements', None)
+        run.assert_not_called()
+
+    def test_check_config(self):
+        conf = test_config.make_conf_from_text('[frr]\nbgp_as = 64500\n')
+        self.assertIsNone(frr.Frr.check_config(conf))
+        self.assertEqual(64500, frr.Frr.from_conf(conf).bgp_as)
+        for text in ('', '[DEFAULT]\nbgp_as = 64500\n'):
+            with self.assertRaisesRegex(ValueError,
+                                        r'^\[frr\] bgp_as is not set$'):
+                frr.Frr.check_config(test_config.make_conf_from_text(text))
 
 
 class TestBackendBase(unittest.TestCase):

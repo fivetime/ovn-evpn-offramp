@@ -22,9 +22,9 @@ import queue
 import threading
 import time
 
-from ovn_evpn_edge import config
-from ovn_evpn_edge import frr as frr_module
+from ovn_evpn_edge.backends import frr as frr_module
 from ovn_evpn_edge.backends import kernel as kernel_module
+from ovn_evpn_edge import config
 from ovn_evpn_edge import model
 from ovn_evpn_edge import nb as nb_module
 from ovn_evpn_edge import reconciler
@@ -92,7 +92,7 @@ class Agent:
         self.nb = nb_module.NbClient(conf, self.notify) if nb is None else nb
         self.reconciler = reconciler.Reconciler(
             kernel_module.Kernel() if kernel is None else kernel,
-            frr_module.Frr(conf.bgp_as) if frr is None else frr,
+            frr_module.Frr.from_conf(conf) if frr is None else frr,
             state.State.load(conf.state_file), now=now, monotonic=monotonic)
         # Held during a reconciliation.
         self._lock = threading.Lock()

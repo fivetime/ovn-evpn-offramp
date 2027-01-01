@@ -14,7 +14,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from ovn_evpn_edge import frr
+from ovn_evpn_edge.backends import frr
 
 AS = 4200000001
 

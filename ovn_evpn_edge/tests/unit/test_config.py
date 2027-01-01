@@ -45,6 +45,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(60, conf.reconcile_interval)
         self.assertEqual(15, conf.frr_reconcile_interval)
         self.assertEqual(30, conf.removal_hold_time)
+        self.assertIsNone(conf.frr.bgp_as)
         self.assertEqual('/var/lib/ovn-evpn-edge/state.json', conf.state_file)
         for name in ('ovn_nb_private_key', 'ovn_nb_certificate',
                      'ovn_nb_ca_cert'):
@@ -147,6 +148,15 @@ protected_prefixes = 10.0.0.0/8, fc00::/7
              'allowed_pool_prefixes', 'static_gateway_addresses',
              'protected_prefixes'},
             {opt.name for opt in config.edge_opts if opt.mutable})
+
+    def test_frr_options(self):
+        self.assertEqual([('bgp_as', False)],
+                         [(opt.name, opt.mutable) for opt in config.frr_opts])
+        conf = make_conf_from_text('[frr]\nbgp_as = 4200000000\n')
+        self.assertEqual(4200000000, conf.frr.bgp_as)
+        conf = make_conf_from_text('[frr]\nbgp_as = 0\n')
+        with self.assertRaises(cfg.ConfigFileValueError):
+            conf.frr.bgp_as
 
     def test_ovn_option_names(self):
         conf = make_conf([])

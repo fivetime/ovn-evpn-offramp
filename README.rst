@@ -37,7 +37,8 @@ this repository::
 
 Copy ``etc/ovn-evpn-edge.conf.sample`` to
 ``/etc/ovn-evpn-edge/ovn-evpn-edge.conf`` and replace the example values. Keep
-``mode = observe`` for now. The agent runs as root without the right to
+``mode = observe`` for now. ``bgp_as`` in the ``[frr]`` section is the AS
+number of the BGP router in the FRR configuration. The agent runs as root without the right to
 override file permissions, so root must own the files it reads, such as the
 private key.
 

@@ -89,7 +89,7 @@ class TestRun(MainTestCase):
         self.assertIn(self.path, err)
 
     def test_missing_bgp_as_returns_2(self):
-        self._assert_refused('bgp_as', bgp_as=None)
+        self._assert_refused('[frr] bgp_as', bgp_as=None)
 
     def test_missing_nb_connection_returns_2(self):
         self._assert_refused('ovn_nb_connection', ovn_nb_connection=None)
@@ -366,7 +366,7 @@ class TestSamples(test_agent.AgentTestCase):
                         settings.public_ipv6_prefixes and
                         settings.allowed_pool_prefixes and
                         settings.protected_prefixes)
-        self.assertIn(conf.bgp_as, range(64496, 64512))
+        self.assertIn(conf.frr.bgp_as, range(64496, 64512))
 
         text = self._read(SAMPLE)
         found = [ipaddress.ip_interface(token) for token in re.findall(

@@ -46,10 +46,6 @@ default_opts = [
                mutable=True,
                help='Time (seconds) an object must stay unwanted before it '
                     'is removed.'),
-    cfg.IntOpt('bgp_as',
-               min=1,
-               max=4294967295,
-               help='AS number of the BGP router in the FRR configuration.'),
     cfg.StrOpt('state_file',
                default='/var/lib/ovn-evpn-edge/state.json',
                help='File recording the objects added by the agent.'),
@@ -70,6 +66,13 @@ ovn_opts = [
     cfg.StrOpt('ovn_nb_ca_cert',
                help='The PEM file with CA certificate that OVN should use to'
                     ' verify certificates presented to it by SSL peers'),
+]
+
+frr_opts = [
+    cfg.IntOpt('bgp_as',
+               min=1,
+               max=4294967295,
+               help='AS number of the BGP router in the FRR configuration.'),
 ]
 
 edge_opts = [
@@ -112,6 +115,7 @@ def register_opts(conf=None):
     conf.register_opts(default_opts)
     conf.register_opts(ovn_opts, 'ovn')
     conf.register_opts(edge_opts, 'edge')
+    conf.register_opts(frr_opts, 'frr')
 
 
 def init(argv, conf=None):

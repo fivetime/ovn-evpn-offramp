@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ovn_evpn_edge import frr
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge import model
 from ovn_evpn_edge import reconciler
 from ovn_evpn_edge import state

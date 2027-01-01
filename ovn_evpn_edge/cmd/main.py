@@ -22,6 +22,7 @@ from oslo_config import cfg
 from oslo_log import log as logging
 
 from ovn_evpn_edge import agent
+from ovn_evpn_edge.backends import frr
 from ovn_evpn_edge import config
 from ovn_evpn_edge import nb
 from ovn_evpn_edge import state
@@ -55,8 +56,7 @@ def check_config(conf):
 
     :raises ValueError: with a message for the user.
     """
-    if conf.bgp_as is None:
-        raise ValueError('[DEFAULT] bgp_as is not set')
+    frr.Frr.check_config(conf)
     if nb.uses_tls(nb.parse_remotes(conf.ovn.ovn_nb_connection)):
         _check_tls_files(conf.ovn)
     agent.Options.load(conf)

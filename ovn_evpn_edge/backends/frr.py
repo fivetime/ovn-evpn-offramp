@@ -19,6 +19,8 @@ import ipaddress
 import re
 import subprocess
 
+from ovn_evpn_edge.backends import base
+
 TIMEOUT = 10
 # of vtysh output quoted in an exception
 MAX_DETAIL = 300
@@ -29,7 +31,7 @@ _UNICAST = ('address-family ipv4 unicast', 'address-family ipv6 unicast')
 _ROUTER_BGP = re.compile(r'router bgp (\S+)(?: as-notation \S+)?\s*')
 
 
-class FrrError(Exception):
+class FrrError(base.BackendError):
     """vtysh could not be run or did not accept a command."""
 
 
@@ -89,16 +91,54 @@ def _run(argv):
                           errors='replace', timeout=TIMEOUT).stdout
 
 
-class Frr:
+def _method(backend, kind, name):
+    """Return the method of the backend for the kind."""
+    if kind != 'announcements':
+        raise ValueError('the frr backend has no %s' % kind)
+    return getattr(backend, name)
+
+
+class Frr(base.Backend):
     """The default VRF BGP instance ``bgp_as`` of the local FRR.
 
     ``run`` takes the vtysh argument vector and returns its standard output.
     Every method raises FrrError on failure.
     """
 
+    name = 'frr'
+    kinds = frozenset({'announcements'})
+    capabilities = base.Capabilities()
+
     def __init__(self, bgp_as, run=_run):
         self.bgp_as = bgp_as
         self._run = run
+
+    @classmethod
+    def check_config(cls, conf):
+        if conf.frr.bgp_as is None:
+            raise ValueError('[frr] bgp_as is not set')
+
+    @classmethod
+    def from_conf(cls, conf):
+        return cls(conf.frr.bgp_as)
+
+    def list(self, kind, scope):
+        return _method(self, kind, 'networks')()
+
+    def add(self, kind, obj):
+        """Announce the prefix.
+
+        FRR does not tell whether it was announced already, so success always
+        counts as created.
+        """
+        _method(self, kind, 'add_network')(obj)
+        return True
+
+    def replace(self, kind, obj):
+        raise ValueError('the frr backend cannot replace %s' % kind)
+
+    def remove(self, kind, obj):
+        _method(self, kind, 'del_network')(obj)
 
     def networks(self):
         """Return the unicast networks of the instance.
