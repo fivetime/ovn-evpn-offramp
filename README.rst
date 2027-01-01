@@ -202,6 +202,25 @@ checks it periodically:
   may behave differently, so check it again with the one on the gateway before
   the addresses are taken out of the netplan file. There is no setting
   ``ManageForeignAddresses=``.
+* On a gateway with FRR, set ``ManageForeignNextHops=no`` next to
+  ``ManageForeignRoutes=no`` in ``networkd.conf``, whether the agent runs or
+  not. Without it, systemd-networkd deletes the nexthop objects of zebra
+  whenever it configures the link they are on again: at a ``netplan apply``, a
+  restart of networkd, a ``networkctl reconfigure`` of that link, or a
+  ``networkctl reload`` after its file has changed. Also after
+  ``netplan generate`` alone, which writes all files anew. The kernel then
+  drops the IPv4 BGP routes that use them without telling zebra, which goes on
+  showing them as installed: they do not come back. This was seen with
+  systemd 259 and FRR 10.7, with IPv4 routes over an IPv6 link-local next hop;
+  the IPv6 routes were back within seconds. Configuring only the bridge of the
+  pools again does not do it.
+
+  The setting is read only when networkd starts, not at ``networkctl reload``.
+  Write it first and then restart networkd: that restart already keeps the
+  nexthops. To put lost routes back without a restart of FRR, add each one
+  again as zebra had it, for example
+  ``ip route replace PREFIX nhid ID proto bgp metric 20``, with the prefixes
+  from ``vtysh -c 'show ip route bgp json'`` and the ID from ``ip nexthop``.
 * Taking an address out of the netplan file removes it once, even with
   ``KeepConfiguration=``. The running agent adds it back in about a second and
   owns it from then on. There is a trap: if networkd is restarted within about
