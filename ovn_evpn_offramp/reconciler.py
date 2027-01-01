@@ -285,7 +285,7 @@ class Reconciler:
             objects = actual.objects(kind)
             if objects is not None:
                 report.actual[kind] = _texts(objects)
-        wanted = self._wanted(desired, actual)
+        wanted = self._wanted(desired)
         for route in self._contested(desired):
             wanted['routes'].add(route)
             report.contested.append('%s: kept as it is, more than one router '
@@ -385,17 +385,17 @@ class Reconciler:
             return e
         return None
 
-    def _wanted(self, desired, actual):
-        """Return what should be there, as a set for each kind."""
+    def _wanted(self, desired):
+        """Return what should be there, as a set for each kind.
+
+        What else is there makes no difference. An announcement of somebody
+        else for exactly the same prefix is there already, so it is neither
+        added nor owned. A broader one, such as that of a default route, does
+        not replace that of a pool: the configuration does not tell whether it
+        is really announced, and others may prefer a longer prefix.
+        """
         source = self.state if desired is None else desired
-        wanted = {kind: set(getattr(source, kind)) for kind in base.KINDS}
-        # What somebody else announces already need not be announced.
-        foreign = ((actual.objects('announcements') or set()) -
-                   self.state.announcements)
-        wanted['announcements'] = {
-            prefix for prefix in wanted['announcements']
-            if not _covered(prefix, foreign)}
-        return wanted
+        return {kind: set(getattr(source, kind)) for kind in base.KINDS}
 
     def _contested(self, desired):
         """Return the routes we own that lead to a contested destination.

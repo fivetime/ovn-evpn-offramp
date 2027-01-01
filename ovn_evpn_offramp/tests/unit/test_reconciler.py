@@ -37,6 +37,10 @@ N4 = '100.64.0.0/15'
 N4B = '203.0.113.0/24'
 N6 = '2001:db8:ef28:2a00:2:1::/96'
 AGGREGATE = '2001:db8:ef28:2a00:2::/80'
+# Foreign statements that contain the prefixes of pools.
+BROADER = ({'0.0.0.0/0'}, {'::/0'}, {AGGREGATE},
+           {'100.64.0.0/14', '203.0.112.0/23', AGGREGATE},
+           {'0.0.0.0/0', '::/0'})
 
 A4 = model.Address(DEVICE, '100.64.0.1/15')
 A6 = model.Address(DEVICE, nb_fixture.V6GW + '/96')
@@ -160,13 +164,15 @@ class TestReconciler(unittest.TestCase):
 
     # Adding
 
-    def test_todays_config_needs_no_writes_and_owns_nothing(self):
+    def test_todays_config_only_lacks_the_announcement_of_a_pool(self):
         self._use(*today())
         report = self._run()
-        self.assertEqual([], self._writes())
-        self.assertEqual(set(), self._owned())
-        self.assertEqual([], report.added + report.deleted +
-                         report.conflicts + report.errors + report.problems)
+        # The IPv6 pool is only a part of what is announced by hand.
+        self.assertEqual([('add_network', N6)], self._writes())
+        self.assertEqual({N6}, self._owned())
+        self.assertEqual([N6], report.added)
+        self.assertEqual([], report.deleted + report.conflicts +
+                         report.errors + report.problems)
 
     def test_empty_gateway_gets_everything_in_order(self):
         calls = mock.Mock()
@@ -193,27 +199,51 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual([('add_route', R1), ('add_route', R2)],
                          [w for w in self.k.writes if 'route' in w[0]])
 
-    def test_covered_prefix_not_announced(self):
-        self._use(fakes.FakeKernel(), fakes.FakeFrr({AGGREGATE}))
-        self._run()
-        self.assertEqual([('add_network', N4), ('add_network', N4B)],
-                         self.f.writes)
-        self.assertEqual({N4, N4B}, self.st.announcements)
+    def test_broader_foreign_statement_does_not_replace_ours(self):
+        for foreign in BROADER:
+            with self.subTest(foreign=foreign):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr(foreign))
+                report = self._run(at=0)
+                self.assertEqual([], report.held + report.errors)
+                self.assertEqual(D.announcements, self.st.announcements)
+                self.assertEqual(D.announcements | foreign,
+                                 self.f.all_networks)
+                self._clear_writes()
+                self._run_through(D, 15, 900)
+                self.assertEqual([], self._writes())
+                # It is never ours either.
+                self._run_through(NOTHING, 960, 1590)
+                self.assertEqual(foreign, self.f.all_networks)
 
-    def test_own_announcement_withdrawn_when_covered_by_foreign_one(self):
-        self._converge()
-        self.f.all_networks.add(AGGREGATE)
-        self.assertEqual(1, len(self._run(at=100).held))
-        self.assertEqual([], self._writes())
-        report = self._run(at=130)
-        self.assertEqual([('del_network', N6)], self._writes())
-        self.assertEqual([N6], report.deleted)
-        self.assertEqual({N4, N4B}, self.st.announcements)
+    def test_broader_foreign_statement_added_later_withdraws_nothing(self):
+        for foreign in BROADER:
+            with self.subTest(foreign=foreign):
+                self.t = 0
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                self.f.all_networks |= foreign
+                for t in range(0, 901, 15):
+                    report = self._run(at=t, kinds=None if t % 60 == 0
+                                       else ANNOUNCEMENTS)
+                    self.assertEqual([], report.held + report.refused)
+                self.assertEqual([], self._writes())
+                self.assertEqual({}, self.st.missing_since)
+                # One that gets lost is added again beside it.
+                self.f.all_networks.discard(N4)
+                self._run(kinds=ANNOUNCEMENTS)
+                self.assertEqual([('add_network', N4)], self._writes())
+
+    def test_foreign_statement_for_the_same_prefix_wins(self):
+        self._use(fakes.FakeKernel(), fakes.FakeFrr({N4, N6}))
+        self._run()
+        self.assertEqual([('add_network', N4B)], self.f.writes)
+        self.assertEqual({N4B}, self.st.announcements)
+        self._run_through(NOTHING, 60, 690)
+        self.assertEqual({N4, N6}, self.f.all_networks)
 
     def test_announcement_gone_just_before_its_removal_is_no_error(self):
         self._converge()
-        self.f.all_networks.add(AGGREGATE)
-        self._run(at=100)
+        self._run(without(D, N6), at=100)
         delete = self.f.del_network
 
         def vanish_first(prefix):
@@ -221,7 +251,7 @@ class TestReconciler(unittest.TestCase):
             delete(prefix)
 
         with mock.patch.object(self.f, 'del_network', vanish_first):
-            report = self._run(at=130)
+            report = self._run(without(D, N6), at=130)
         self.assertEqual([], report.errors)
         self.assertEqual([N6], report.deleted)
         self.assertEqual({N4, N4B}, self.st.announcements)
@@ -275,6 +305,7 @@ class TestReconciler(unittest.TestCase):
         k, f = today()
         foreign = dataclasses.replace(R1, via=OTHER_VIA)
         k.all_routes = {foreign, R2}
+        f.all_networks.add(N6)
         self._use(k, f)
         report = self._run()
         self.assertEqual([], self._writes())
@@ -1706,8 +1737,7 @@ class TestReconciler(unittest.TestCase):
 
     def test_kernel_runs_leave_the_guards_alone(self):
         self._converge()
-        self.f.all_networks.add(AGGREGATE)
-        desired = without(D, R1)
+        desired = without(D, R1, N6)
         self._run(desired, at=0)
         timers = {repr(R1): 0, repr(N6): 0}
         self.assertEqual(timers, self.st.missing_since)
@@ -1752,12 +1782,12 @@ class TestReconciler(unittest.TestCase):
         self._assert_mentions(repr(R1), report.held)
         self.assertEqual([], self._writes())
 
-    def _assert_covered_hold_starts_over(self, *, covered_at_end):
+    def _assert_outage_ages_no_timers(self, *, covered_at_end):
         """Cover all our announcements, then let FRR fail for a while."""
         self._converge()
         foreign = {'100.64.0.0/14', '203.0.112.0/23', AGGREGATE}
         self.f.all_networks |= foreign
-        self.assertEqual(3, len(self._run(at=1).held))
+        self.assertEqual([], self._run(at=1).held)
         self.f.down = True
         for t in range(61, 1000, 60):
             self._run(at=t)
@@ -1770,14 +1800,14 @@ class TestReconciler(unittest.TestCase):
             self._run(desired, at=1000)
         self.f.down = False
         report = self._run(desired, at=1001)
-        self.assertEqual(3, len(report.held))
+        self.assertEqual(0 if covered_at_end else 3, len(report.held))
         self.assertEqual([], report.deleted + self._writes())
 
     def test_outage_does_not_age_timers_of_covered_then_undesired(self):
-        self._assert_covered_hold_starts_over(covered_at_end=False)
+        self._assert_outage_ages_no_timers(covered_at_end=False)
 
     def test_outage_does_not_age_timers_of_covered(self):
-        self._assert_covered_hold_starts_over(covered_at_end=True)
+        self._assert_outage_ages_no_timers(covered_at_end=True)
 
     def test_partial_run_logs_an_entry_once(self):
         logging.disable(logging.NOTSET)
