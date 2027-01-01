@@ -71,8 +71,10 @@ is set to ``enforce``.
 Deployment
 ==========
 
-Install the agent into a virtual environment of its own, from a checkout of
-this repository::
+The installation needs ``git``, as the version comes from the git checkout (a
+copy of the files without ``.git`` cannot be installed), ``python3-venv``, and
+access to PyPI or to a mirror that has the wheels. Install the agent into a
+virtual environment of its own, from a checkout of this repository::
 
     python3 -m venv /opt/ovn-evpn-offramp
     /opt/ovn-evpn-offramp/bin/pip install .
@@ -116,13 +118,15 @@ If that is right, set ``mode = enforce``. Changes to the configuration are
 applied with ``systemctl reload ovn-evpn-offramp``. If anything in the file is
 wrong, none of it is: the log has an error, ``reload rejected, previous
 configuration stays in effect``, and the reason. ``systemctl reload`` returns 0
-all the same, as it only sends a signal. Look at the log, and at ``mode`` in the
-``status``. Options that the sample marks as such need a restart instead.
+all the same, as it only sends a signal. Look at the log, and at ``mode`` in
+the ``status``. Options that the sample marks as such need a restart instead.
 
-Stopping, restarting, upgrading or reloading the agent never changes the
-kernel or FRR by itself. If it is stopped while it is making changes, it
-finishes the one at hand, and the last report is marked ``incomplete``. While it is stopped, everything it has added stays.
-Only one agent can run with a state file: a second one refuses to start.
+Stopping, restarting, upgrading or reloading the agent never changes the kernel
+or FRR by itself. If it is stopped while it is making changes, it finishes the
+one at hand, and the last report is marked ``incomplete``. While it is stopped,
+everything it has added stays, unless something else removes it: see below for
+``netplan apply`` and FRR. Only one agent can run with a state file: a second
+one refuses to start.
 
 Operations
 ==========
@@ -137,21 +141,47 @@ runs repair what it has missed. FRR does not report changes, so the agent
 checks it periodically:
 
 * ``systemctl reload frr`` and a restart of FRR remove the ``network``
-  statements of the agent. They are missing until the next check of FRR, up to
-  ``announcement_reconcile_interval`` seconds later.
-* Recreating the bridge, for example with ``netplan apply``, removes the
-  addresses and routes of the agent. They are back about two seconds after the
-  bridge is, or with the next full run, up to ``reconcile_interval`` seconds
-  later, should the agent have missed the change.
+  statements of the agent. No pool is announced by it until the next check of
+  FRR, up to ``announcement_reconcile_interval`` seconds later; 12.6 seconds
+  were measured with the default of 15.
+* On a bridge that netplan or systemd-networkd manages, every ``netplan apply``
+  and every restart of systemd-networkd, also by a package upgrade, removes
+  all addresses and routes that networkd has not configured itself. That is so
+  even if nothing has changed, and the bridge is not created anew. The pools
+  have no gateway until the agent has put them back, in about a second while it
+  runs. While it is stopped, they stay gone.
+
+  ``ManageForeignRoutes=no`` in ``networkd.conf`` is the setting that makes
+  networkd keep the routes of others. The addresses need a setting as well;
+  which one works has not been tested. Verify it on the gateway before the
+  addresses are taken out of the netplan configuration.
+* If the bridge is deleted and created again, the addresses and routes are back
+  about two seconds after it is, or with the next full run, up to
+  ``reconcile_interval`` seconds later, should the agent have missed the
+  change.
+
+``write memory``, and anything else that saves the running configuration of
+FRR, also stores the ``network`` statements of the agent in ``frr.conf``. After
+a restart of FRR they come back from there. If the agent has removed one in the
+meantime, it takes that for the work of somebody else and never removes it.
+Check ``frr.conf`` after such a save: a ``network`` statement in it that
+``status`` lists under ``owned`` was added by the agent, so remove it from the
+file.
 
 A run that such a change in the kernel causes only adds and repairs. It never
 deletes anything and does not affect the delays below; deletes are left to the
 other runs.
 
 If another program keeps removing the addresses or routes that the agent adds,
-the agent now adds them again every second or two instead of once a minute, and
-identical log lines of consecutive runs are suppressed: find the other program
-and stop it from doing so.
+the agent now adds them again every second or two instead of once a minute:
+find the other program and stop it from doing so. The log does not show how
+often that happens. An entry that the run before had as well is not logged
+again, so the log cannot be used to count repairs.
+
+The agent keeps the routes it lists in memory for a moment. It was measured to
+use 52 MiB with a small main routing table, 94 MiB with 5,000 routes and
+364 MiB with 50,000, and up to 579 MiB after many of these had changed. It does
+not give the memory back when the routes are gone.
 
 Some changes, deletes above all, are delayed or not done at all:
 
@@ -165,6 +195,10 @@ Some changes, deletes above all, are delayed or not done at all:
   status lists them under ``refused``. If a reload shortens
   ``bulk_removal_hold_time``, what has already waited that long is removed at
   once.
+* An empty or wiped OVN NB database looks as if nothing were wanted any more.
+  With the defaults, removals start about 630 seconds after that, with the
+  announcements. Entries under ``refused``, which are errors in the log, are
+  the signal to act on before: raise an alert for them.
 * Only the kinds listed in ``automatic_removal`` are removed, by default all.
   Leave ``addresses`` out, for example, so that the gateway address of a pool
   is never withdrawn without a person. Objects of the other kinds stay until
@@ -210,8 +244,8 @@ The state file decides what may be removed:
   Remove what is not needed any more by hand.
 * The file is saved after each object that the agent adds. Should it be killed
   in the instant between the two, that one address, route or announcement does
-  not belong to it either. It is never removed, and a route shows as a permanent
-  conflict once it should have another next hop. Find the routes with
+  not belong to it either. It is never removed, and a route shows as a
+  permanent conflict once it should have another next hop. Find the routes with
   ``ip route show proto 201`` and ``ip -6 route show proto 201``, compare them
   with ``owned`` in the status, and delete those that are missing there. For
   addresses and announcements, compare ``ip address`` and the running

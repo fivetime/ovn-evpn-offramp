@@ -2,7 +2,8 @@
 # are examples from the ranges reserved for documentation: replace them.
 #
 # Apply changes with "systemctl reload ovn-evpn-offramp". If anything in the file
-# is wrong, all options keep their previous values and an error is logged.
+# is wrong, all options keep their previous values and an error is logged;
+# the command returns 0 all the same, as it only sends a signal.
 # Options marked "needs a restart" are not changed by a reload. Neither a
 # reload nor a restart removes anything from the kernel or FRR by itself.
 #
@@ -20,7 +21,8 @@ mode = observe
 reconcile_interval = 60
 
 # Seconds between two checks of the BGP announcements. FRR forgets what the
-# agent added when it is restarted.
+# agent added when it is restarted or reloaded, and nothing is announced by the
+# agent from then to the next check.
 announcement_reconcile_interval = 15
 
 # Seconds an object of the agent must stay unwanted before it is removed.
@@ -31,6 +33,8 @@ removal_hold_time = 30
 # it has a gateway address, everything the agent owns of a kind, or a large
 # part of all it owns. 0 means that it waits no longer than any other. If a
 # reload shortens it, what has already waited that long is removed at once.
+# An empty OVN NB database also leads to a bulk removal, after about 630
+# seconds with the defaults: raise an alert for "refused" in the status or log.
 bulk_removal_hold_time = 600
 
 # What the agent removes when it is not wanted any more: any of addresses,

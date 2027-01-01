@@ -263,6 +263,8 @@ agent 不加、不归自己、也不删。只是包含 P 的语句(`0.0.0.0/0`�
 
 ### 6.5 运行方式
 
+- 安装前提:`git`(版本号由 pbr 从 git 检出里取)、`python3-venv`、能访问 PyPI 或
+  本地 wheel 镜像。
 - 网关上用 Python 虚拟环境安装,systemd 单元以 root 运行,能力只留
   `CAP_NET_ADMIN`,并加入 `frrvty` 组以调用 `vtysh`。
 - 配置文件、systemd 单元、证书位置登记在 gitans 的网关主机目录下。
@@ -274,7 +276,25 @@ agent 不加、不归自己、也不删。只是包含 P 的语句(`0.0.0.0/0`�
 - 同一个状态文件只允许一个 agent:启动时对 `<状态文件>.lock` 加独占锁,拿不到
   就报错退出(返回 2)。`status` 不加锁。
 - 改配置不需要重启:`systemctl reload`(SIGHUP)重新读取配置文件并立即
-  核对一次。
+  核对一次。文件有任何错误就整份不生效,日志写明"reload rejected";但命令只是发
+  信号,仍然返回 0,要看日志或 `status`。
+- 停止期间"什么都不变"只针对 agent 自己。网桥由 netplan/systemd-networkd 管理时,
+  每次 `netplan apply`、每次 systemd-networkd 重启(包括软件包升级引起的)都会把
+  networkd 自己没有配置的地址和路由全部清掉,哪怕配置没变,网桥也不会重建。agent
+  在运行时约 1 秒补回;停着时就一直没有。`networkd.conf` 里的
+  `ManageForeignRoutes=no` 是让 networkd 保留外来路由的设置;地址也需要相应的设置,
+  哪一个有效还没有验证。
+- FRR 上的 `write memory`(或任何保存运行配置的操作)会把 agent 加的 `network` 也
+  写进 frr.conf。FRR 重启后它们从文件里回来;如果这期间 agent 已经撤掉了它,就被
+  当成别人的,永不删除。每次这样保存之后,要拿 frr.conf 和 `status` 的 `owned`
+  对照,把属于 agent 的语句从文件里去掉。
+- FRR 重载(`systemctl reload frr`)或重启后,agent 的宣告全部消失,直到下一次宣告
+  核对才补回(最长 `announcement_reconcile_interval`,实测 12.6 秒)。
+- 日志里和上一轮相同的条目不重复记录,所以不能用日志统计补回了多少次。
+- NB 数据库变空或被清空时,按默认值约 630 秒后开始删除。在那之前 `status` 和日志里
+  会出现 `refused`,要对它设告警。
+- 内存:主路由表很小时 52 MiB,5,000 条路由 94 MiB,50,000 条 364 MiB,大量变动之后
+  最高 579 MiB,路由消失后不归还。
 - 状态:`ovn-evpn-offramp status` 打印应有状态、实际状态、差异、上次核对时间;
   同样内容写入状态文件。上次全量核对之后单独做的 FRR 核对显示在 `frr_check`
   下。日志进 journald。
@@ -323,7 +343,9 @@ release notes;对应单测。
 4. 改为 `enforce`。此时现有对象都已存在,agent 只会加上第 3 步列在 `would_add` 里的
    那条 IPv6 地址池宣告。
 5. 从 netplan 和 frr.conf 里去掉第 2 节那三类内容,让 agent 接管。这一步会
-   动网关的网络配置,要选时间窗口并准备回退(恢复原文件)。
+   动网关的网络配置,要选时间窗口并准备回退(恢复原文件)。地址从 netplan 去掉之前,
+   必须先在网关上验证好让 networkd 保留外来地址的设置(见 6.5),否则以后每次
+   `netplan apply` 或 networkd 重启,全部地址池都会短暂没有网关。
 
 已知遗留(agent 不会碰,需要人工决定):
 
