@@ -4,7 +4,7 @@
 
 **Goal:** Put the kernel and FRR behind one backend interface, drive the agent from a pending-work table fed by events, and add kernel change notifications — with version-one behaviour otherwise unchanged.
 
-**Architecture:** `ovn_evpn_edge/backends/` holds the interface (`base.py`), a registry and the two backends. The reconciler takes a `{kind: backend}` mapping and a set of kinds to look at instead of `kernel, frr, frr_only`. The agent owns a list of `Target` objects (one in this version) and a single-threaded loop that reads an `events.Pending` table; events are hints that never carry the change.
+**Architecture:** `ovn_evpn_offramp/backends/` holds the interface (`base.py`), a registry and the two backends. The reconciler takes a `{kind: backend}` mapping and a set of kinds to look at instead of `kernel, frr, frr_only`. The agent owns a list of `Target` objects (one in this version) and a single-threaded loop that reads an `events.Pending` table; events are hints that never carry the change.
 
 **Tech Stack:** Python 3.12+, stdlib threads, pyroute2, oslo.config, unittest. No new dependencies.
 
@@ -18,10 +18,10 @@
 - No safety rule of the earlier design may get weaker. An existing test assertion may change only where this plan names the change (message prefixes, renamed keys, renamed parameters); otherwise an assertion that fails is a regression to fix in the code.
 - Kind names and order: `KINDS = ('addresses', 'routes', 'announcements')`. Additions go in this order, deletions in the reverse order.
 - Test commands (all must pass at the end of every task):
-  - unit: `systemd-run --scope -q -p MemoryMax=8G timeout 300 /var/tmp/ovn-evpn-edge-venv/bin/python -m unittest discover -s ovn_evpn_edge/tests/unit -t .`
-  - kernel functional: `systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-edge-venv/bin/python -m unittest discover -s ovn_evpn_edge/tests/functional -t . -p 'test_kernel*.py'`
-  - NB functional: `systemd-run --scope -q -p MemoryMax=8G -E OVN_NB_SCHEMA=/root/openstack/ovn/ovn-nb.ovsschema timeout 300 /var/tmp/ovn-evpn-edge-venv/bin/python -m unittest ovn_evpn_edge.tests.functional.test_nb`
-  - `/var/tmp/ovn-evpn-edge-venv/bin/flake8 ovn_evpn_edge` prints nothing.
+  - unit: `systemd-run --scope -q -p MemoryMax=8G timeout 300 /var/tmp/ovn-evpn-offramp-venv/bin/python -m unittest discover -s ovn_evpn_offramp/tests/unit -t .`
+  - kernel functional: `systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-offramp-venv/bin/python -m unittest discover -s ovn_evpn_offramp/tests/functional -t . -p 'test_kernel*.py'`
+  - NB functional: `systemd-run --scope -q -p MemoryMax=8G -E OVN_NB_SCHEMA=/root/openstack/ovn/ovn-nb.ovsschema timeout 300 /var/tmp/ovn-evpn-offramp-venv/bin/python -m unittest ovn_evpn_offramp.tests.functional.test_nb`
+  - `/var/tmp/ovn-evpn-offramp-venv/bin/flake8 ovn_evpn_offramp` prints nothing.
 - No real site data anywhere: only documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`) and private AS numbers `64496`–`64511` / `4200000000`+.
 - Code, comments and commit messages in English. Commits: author identity of the existing history (`E=$(git log -1 --format=%ae); N=$(git log -1 --format=%an); git -c user.email="$E" -c user.name="$N" commit …`, never print the e-mail), `git add` by explicit path, one trailer `Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>`, no session link, no amend, no push.
 - Do not edit `docs/superpowers/plans/2026-12-31-*` or either spec.
@@ -39,8 +39,8 @@
 ### Task 1: Backend interface, registry and contract tests
 
 **Files:**
-- Create: `ovn_evpn_edge/backends/__init__.py`, `ovn_evpn_edge/backends/base.py`
-- Create: `ovn_evpn_edge/tests/unit/backend_contract.py`, `ovn_evpn_edge/tests/unit/test_backends.py`
+- Create: `ovn_evpn_offramp/backends/__init__.py`, `ovn_evpn_offramp/backends/base.py`
+- Create: `ovn_evpn_offramp/tests/unit/backend_contract.py`, `ovn_evpn_offramp/tests/unit/test_backends.py`
 
 **Interfaces:**
 - Produces (`backends/base.py`):
@@ -72,9 +72,9 @@
 ### Task 2: Kernel backend
 
 **Files:**
-- Move: `ovn_evpn_edge/kernel.py` → `ovn_evpn_edge/backends/kernel.py` (`git mv`)
-- Modify: `ovn_evpn_edge/reconciler.py`, `ovn_evpn_edge/agent.py` (imports only), `ovn_evpn_edge/tests/unit/fakes.py`, every test importing `ovn_evpn_edge.kernel`
-- Test: `ovn_evpn_edge/tests/functional/test_kernel_contract.py` (new), `ovn_evpn_edge/tests/unit/test_backends.py`
+- Move: `ovn_evpn_offramp/kernel.py` → `ovn_evpn_offramp/backends/kernel.py` (`git mv`)
+- Modify: `ovn_evpn_offramp/reconciler.py`, `ovn_evpn_offramp/agent.py` (imports only), `ovn_evpn_offramp/tests/unit/fakes.py`, every test importing `ovn_evpn_offramp.kernel`
+- Test: `ovn_evpn_offramp/tests/functional/test_kernel_contract.py` (new), `ovn_evpn_offramp/tests/unit/test_backends.py`
 
 **Interfaces:**
 - Consumes: Task 1.
@@ -95,16 +95,16 @@
 ### Task 3: FRR backend and its own configuration group
 
 **Files:**
-- Move: `ovn_evpn_edge/frr.py` → `ovn_evpn_edge/backends/frr.py`
-- Modify: `ovn_evpn_edge/config.py`, `ovn_evpn_edge/cmd/main.py`, `ovn_evpn_edge/agent.py`, `ovn_evpn_edge/reconciler.py` (imports), `ovn_evpn_edge/tests/unit/fakes.py`, `etc/ovn-evpn-edge.conf.sample`, `README.rst`, tests importing `ovn_evpn_edge.frr` or setting `bgp_as`
-- Test: `ovn_evpn_edge/tests/unit/test_backends.py`, `test_frr.py`, `test_config.py`, `test_main.py`
+- Move: `ovn_evpn_offramp/frr.py` → `ovn_evpn_offramp/backends/frr.py`
+- Modify: `ovn_evpn_offramp/config.py`, `ovn_evpn_offramp/cmd/main.py`, `ovn_evpn_offramp/agent.py`, `ovn_evpn_offramp/reconciler.py` (imports), `ovn_evpn_offramp/tests/unit/fakes.py`, `etc/ovn-evpn-offramp.conf.sample`, `README.rst`, tests importing `ovn_evpn_offramp.frr` or setting `bgp_as`
+- Test: `ovn_evpn_offramp/tests/unit/test_backends.py`, `test_frr.py`, `test_config.py`, `test_main.py`
 
 **Interfaces:**
 - Produces:
   - `FrrError(base.BackendError)`.
   - `class Frr(base.Backend)`: `name = 'frr'`, `kinds = {'announcements'}`, `capabilities = Capabilities()`. `list('announcements', None)` → `networks()`; `add` → `add_network` then `True` (FRR cannot tell, spec §4.4 rule 1); `remove` → `del_network`. Registered.
   - `Frr.check_config(conf)`: `ValueError('[frr] bgp_as is not set')` when `conf.frr.bgp_as is None`. `Frr.from_conf(conf)` → `cls(conf.frr.bgp_as)`.
-  - `config.py`: `bgp_as` leaves `[DEFAULT]`; new group `frr` with `IntOpt('bgp_as')` (same bounds and help as today). `config.frr_opts` exported like `edge_opts`.
+  - `config.py`: `bgp_as` leaves `[DEFAULT]`; new group `frr` with `IntOpt('bgp_as')` (same bounds and help as today). `config.frr_opts` exported like `offramp_opts`.
   - `cmd/main.check_config` no longer checks `bgp_as` itself: it calls `Frr.check_config(conf)` for now (Task 7 replaces this with the selected backends).
   - `FakeFrr` becomes a `base.Backend` (dispatching to its existing `networks/add_network/del_network`, `writes` unchanged).
   - `reconciler._add`: the `or kind == 'announcements'` exception is removed — `Frr.add`/`FakeFrr.add` return `True` instead. Nothing else in the reconciler changes in this task.
@@ -122,7 +122,7 @@
 Mechanical: same behaviour, generic code.
 
 **Files:**
-- Modify: `ovn_evpn_edge/reconciler.py`, `ovn_evpn_edge/agent.py`, `ovn_evpn_edge/tests/unit/test_reconciler.py`, `test_agent.py`, `test_main.py`
+- Modify: `ovn_evpn_offramp/reconciler.py`, `ovn_evpn_offramp/agent.py`, `ovn_evpn_offramp/tests/unit/test_reconciler.py`, `test_agent.py`, `test_main.py`
 
 **Interfaces:**
 - Produces:
@@ -137,7 +137,7 @@ Mechanical: same behaviour, generic code.
 - [ ] **Step 1:** In the tests replace `Reconciler(kernel, frr, …)` by the mapping, `frr_only=True` by `kinds=frozenset({'announcements'})`, `Agent(…, kernel=k, frr=f)` by `backends=`; add a test that a missing kind and a backend that does not serve its kind raise `ValueError`.
 - [ ] **Step 2:** Run: fail.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** All test commands pass. `grep -n "kernel\|frr" ovn_evpn_edge/reconciler.py` shows only comments/docstrings that describe `frr_check` (gone in Task 5) — no import, no attribute.
+- [ ] **Step 4:** All test commands pass. `grep -n "kernel\|frr" ovn_evpn_offramp/reconciler.py` shows only comments/docstrings that describe `frr_check` (gone in Task 5) — no import, no attribute.
 - [ ] **Step 5:** Commit: `reconciler: work on a mapping of kinds to backends`.
 
 ---
@@ -145,8 +145,8 @@ Mechanical: same behaviour, generic code.
 ### Task 5: Partial runs for any set of kinds
 
 **Files:**
-- Modify: `ovn_evpn_edge/reconciler.py`, `ovn_evpn_edge/state.py` (only if the report layout needs it), `ovn_evpn_edge/cmd/main.py` (status), `README.rst`
-- Test: `ovn_evpn_edge/tests/unit/test_reconciler.py`, `test_main.py`, `fakes.py`
+- Modify: `ovn_evpn_offramp/reconciler.py`, `ovn_evpn_offramp/state.py` (only if the report layout needs it), `ovn_evpn_offramp/cmd/main.py` (status), `README.rst`
+- Test: `ovn_evpn_offramp/tests/unit/test_reconciler.py`, `test_main.py`, `fakes.py`
 
 **Interfaces:**
 - Produces — `run(kinds=…)` accepts any non-empty subset of `KINDS`, with the rules of spec §6.4:
@@ -156,7 +156,7 @@ Mechanical: same behaviour, generic code.
   4. Delete order: a run deletes objects of kind K only if its set contains K and every kind deleted before K (`announcements` → `routes` → `addresses`). So `{'announcements'}` may delete announcements; `{'routes'}`, `{'addresses'}`, `{'addresses', 'routes'}` delete nothing; guards and timers are still evaluated. A full run is unchanged (also when FRR fails to list).
   5. Backend without in-place replace (`'routes' not in capabilities.replace`): when the wanted route differs from exactly one owned route to the same destination on the same device, in one run `remove` the old one, `add` the new one, no hold time; if the `add` fails, `add` the old one back (ownership kept if that succeeds) and report the error. Conflict rules for foreign routes are the same as in the replace branch.
   6. Report storage: the state's `report` is the last full report plus `'partial': {key: report_dict}` where `key` is the sorted kind names joined by `+` (`'announcements'`, `'addresses+routes'`); each partial run overwrites its key; a full run stores `'partial': {}`. The `frr_check` key is gone. The per-run log de-duplication (`self._logged`) is keyed the same way.
-  - `ovn-evpn-edge status` prints each entry of `partial` after the full report under a heading naming the kinds, in place of the FRR check.
+  - `ovn-evpn-offramp status` prints each entry of `partial` after the full report under a heading naming the kinds, in place of the FRR check.
 - `fakes.py`: `FakeKernel.capabilities` can be overridden per instance to drop `replace` for rule 5 tests.
 
 - [ ] **Step 1:** Write tests, one per rule:
@@ -168,7 +168,7 @@ Mechanical: same behaviour, generic code.
   - rule 6: layout after partial, second partial of another key, then full; `status` output shows a partial section and no `frr_check`.
 - [ ] **Step 2:** Run: fail.
 - [ ] **Step 3:** Implement. Remove the `ValueError` restriction and the `NotImplementedError` of Task 4.
-- [ ] **Step 4:** All test commands pass; `git grep -n "frr_check\|frr_only" -- ovn_evpn_edge README.rst` prints nothing.
+- [ ] **Step 4:** All test commands pass; `git grep -n "frr_check\|frr_only" -- ovn_evpn_offramp README.rst` prints nothing.
 - [ ] **Step 5:** Commit: `reconciler: partial runs for any set of kinds`.
 
 ---
@@ -176,8 +176,8 @@ Mechanical: same behaviour, generic code.
 ### Task 6: The pending-work table
 
 **Files:**
-- Create: `ovn_evpn_edge/events.py`
-- Test: `ovn_evpn_edge/tests/unit/test_events.py`
+- Create: `ovn_evpn_offramp/events.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_events.py`
 
 **Interfaces:**
 - Produces `class Pending(monotonic=time.monotonic)`:
@@ -201,12 +201,12 @@ Mechanical: same behaviour, generic code.
 ### Task 7: Backend selection and targets
 
 **Files:**
-- Create: `ovn_evpn_edge/target.py`
-- Modify: `ovn_evpn_edge/config.py`, `ovn_evpn_edge/agent.py`, `ovn_evpn_edge/cmd/main.py`, `etc/ovn-evpn-edge.conf.sample`, `README.rst`
-- Test: `ovn_evpn_edge/tests/unit/test_config.py`, `test_agent.py`, `test_main.py`, new `test_target.py`
+- Create: `ovn_evpn_offramp/target.py`
+- Modify: `ovn_evpn_offramp/config.py`, `ovn_evpn_offramp/agent.py`, `ovn_evpn_offramp/cmd/main.py`, `etc/ovn-evpn-offramp.conf.sample`, `README.rst`
+- Test: `ovn_evpn_offramp/tests/unit/test_config.py`, `test_agent.py`, `test_main.py`, new `test_target.py`
 
 **Interfaces:**
-- Produces (`config.py`, group `[edge]`, none of them mutable): `address_backend` (default `kernel`), `route_backend` (default `kernel`), `announcement_backend` (default `frr`); `frr_reconcile_interval` is renamed `announcement_reconcile_interval` (same default 15, same bounds, still mutable).
+- Produces (`config.py`, group `[offramp]`, none of them mutable): `address_backend` (default `kernel`), `route_backend` (default `kernel`), `announcement_backend` (default `frr`); `frr_reconcile_interval` is renamed `announcement_reconcile_interval` (same default 15, same bounds, still mutable).
   - `config.selected_backends(conf) -> dict[str, type[Backend]]` keyed by kind; `ValueError` naming the option when the name is not registered or the class does not serve the kind (e.g. `announcement_backend = kernel`).
 - Produces (`target.py`):
   ```python
@@ -230,7 +230,7 @@ Mechanical: same behaviour, generic code.
 - `agent.py` and `target.py` import no concrete backend.
 
 - [ ] **Step 1:** Tests: defaults select `Kernel, Kernel, Frr`; unknown name and wrong kind → `ValueError` naming the option, and `main` exits 2; the three options are not in the mutable set; one instance serves two kinds (`target.backends['addresses'] is target.backends['routes']`, `len(distinct_backends()) == 2`); with a registered test backend class serving announcements and selected, a missing `[frr] bgp_as` is not an error; existing agent tests pass with the renamed option.
-- [ ] **Step 2:** Run: fail. **Step 3:** Implement; sample config and README document the four options. **Step 4:** All test commands pass; `git grep -n "frr_reconcile_interval"` prints nothing outside `docs/`; `grep -n "import.*kernel\|import.*frr" ovn_evpn_edge/agent.py ovn_evpn_edge/target.py ovn_evpn_edge/reconciler.py` prints nothing.
+- [ ] **Step 2:** Run: fail. **Step 3:** Implement; sample config and README document the four options. **Step 4:** All test commands pass; `git grep -n "frr_reconcile_interval"` prints nothing outside `docs/`; `grep -n "import.*kernel\|import.*frr" ovn_evpn_offramp/agent.py ovn_evpn_offramp/target.py ovn_evpn_offramp/reconciler.py` prints nothing.
 - [ ] **Step 5:** Commit: `agent: backends chosen by configuration, one target object`.
 
 ---
@@ -238,8 +238,8 @@ Mechanical: same behaviour, generic code.
 ### Task 8: The event loop
 
 **Files:**
-- Modify: `ovn_evpn_edge/agent.py`, `ovn_evpn_edge/cmd/main.py` (signal handlers call the new requests if names change)
-- Test: `ovn_evpn_edge/tests/unit/test_agent.py`
+- Modify: `ovn_evpn_offramp/agent.py`, `ovn_evpn_offramp/cmd/main.py` (signal handlers call the new requests if names change)
+- Test: `ovn_evpn_offramp/tests/unit/test_agent.py`
 
 **Interfaces:**
 - Consumes: `events.Pending` (Task 6), `Target` (Task 7), `Reconciler.run(kinds=…)` (Task 5).
@@ -279,8 +279,8 @@ Mechanical: same behaviour, generic code.
 ### Task 9: Kernel change notifications
 
 **Files:**
-- Modify: `ovn_evpn_edge/backends/kernel.py`, `ovn_evpn_edge/agent.py`, `ovn_evpn_edge/tests/unit/fakes.py`, `README.rst`
-- Test: `ovn_evpn_edge/tests/functional/test_kernel_watch.py` (new; matched by the kernel functional command), `ovn_evpn_edge/tests/unit/test_agent.py`
+- Modify: `ovn_evpn_offramp/backends/kernel.py`, `ovn_evpn_offramp/agent.py`, `ovn_evpn_offramp/tests/unit/fakes.py`, `README.rst`
+- Test: `ovn_evpn_offramp/tests/functional/test_kernel_watch.py` (new; matched by the kernel functional command), `ovn_evpn_offramp/tests/unit/test_agent.py`
 
 **Interfaces:**
 - Produces: `Kernel.capabilities.notifies = True`; `Kernel.watch(notify, devices)` starts one daemon thread that subscribes to netlink link, address and route notifications (IPv4 and IPv6) and calls `notify(kinds)`:

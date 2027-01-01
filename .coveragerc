@@ -1,8 +1,8 @@
-# Modified for ovn-evpn-edge.
+# Modified for ovn-evpn-offramp.
 [run]
 branch = True
-source = ovn_evpn_edge
-omit = ovn_evpn_edge/tests/*
+source = ovn_evpn_offramp
+omit = ovn_evpn_offramp/tests/*
 
 [report]
 ignore_errors = True

@@ -1,4 +1,4 @@
-# ovn-evpn-edge 出口网关 agent 实施计划
+# ovn-evpn-offramp 出口网关 agent 实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -12,17 +12,17 @@
 
 ## Global Constraints
 
-- 包名 `ovn_evpn_edge`,命令 `ovn-evpn-edge`,发行名 `ovn-evpn-edge`,`python_requires = >=3.12`。
+- 包名 `ovn_evpn_offramp`,命令 `ovn-evpn-offramp`,发行名 `ovn-evpn-offramp`,`python_requires = >=3.12`。
 - 运行依赖只有:`pbr`、`ovs`、`ovsdbapp`、`pyroute2`、`oslo.config`、`oslo.log`。不得引入 eventlet、oslo.service、oslo.privsep、stevedore、neutron-lib、Jinja2、tenacity。
   (与设计 6.6/8 的出入,计划作者的决定:不先试 oslo.service,直接用标准库线程;重试由核对循环本身承担,所以不留 tenacity。)
 - agent 的代码里不得出现任何写 NB 的调用。
 - agent 不得触碰 `network_device_mappings` / `static_pools` 之外的设备,不得改 BGP 邻居、EVPN、loopback。
 - 只删除状态文件里登记的对象;NB 未同步时不做任何删除;agent 停止、重启、重读配置时不得改动内核和 FRR。
-- 配置项名称和默认值照设计 6.1 原样:`mode`(`observe`/`enforce`,默认 `observe`)、`reconcile_interval=60`、`frr_reconcile_interval=15`、`removal_hold_time=30`、`bgp_as`、`[ovn] ovn_nb_connection / ovn_nb_private_key / ovn_nb_certificate / ovn_nb_ca_cert`、`[edge] network_device_mappings / tenant_prefixes / pool_prefixes / static_pools / protected_prefixes`。另加 `[DEFAULT] state_file`,默认 `/var/lib/ovn-evpn-edge/state.json`。
+- 配置项名称和默认值照设计 6.1 原样:`mode`(`observe`/`enforce`,默认 `observe`)、`reconcile_interval=60`、`frr_reconcile_interval=15`、`removal_hold_time=30`、`bgp_as`、`[ovn] ovn_nb_connection / ovn_nb_private_key / ovn_nb_certificate / ovn_nb_ca_cert`、`[offramp] network_device_mappings / tenant_prefixes / pool_prefixes / static_pools / protected_prefixes`。另加 `[DEFAULT] state_file`,默认 `/var/lib/ovn-evpn-offramp/state.json`。
 - 所有地址和网段在进入比较之前都用 `ipaddress` 规范化成字符串(`2001:db8:ef28:2a00:2:1:0:1` 与 `…:2:1::1` 是同一个地址)。
 - 代码、注释、提交说明用英文;每个新文件带仓库现有的 Apache 许可头。
-- 测试用 `unittest.TestCase`,放在 `ovn_evpn_edge/tests/unit/` 和 `ovn_evpn_edge/tests/functional/`。每个新测试先在没有实现的代码上看它失败。
-- 开发环境:`python3.14 -m venv /var/tmp/ovn-evpn-edge-venv`,`pip install -e . -r test-requirements.txt`。下文 `$PY` 指 `systemd-run --scope -q -p MemoryMax=8G timeout 300 /var/tmp/ovn-evpn-edge-venv/bin/python`。
+- 测试用 `unittest.TestCase`,放在 `ovn_evpn_offramp/tests/unit/` 和 `ovn_evpn_offramp/tests/functional/`。每个新测试先在没有实现的代码上看它失败。
+- 开发环境:`python3.14 -m venv /var/tmp/ovn-evpn-offramp-venv`,`pip install -e . -r test-requirements.txt`。下文 `$PY` 指 `systemd-run --scope -q -p MemoryMax=8G timeout 300 /var/tmp/ovn-evpn-offramp-venv/bin/python`。
 - 提交:分支 `edge-gateway`,按路径提交(`git commit -m … -- <paths>`),不用 `-a`;作者邮箱取 `git -C /root/openstack/parallax log -1 --format=%ae` 经 `-c user.email=` 传入;结尾一行 `Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>`,不带任何会话链接。不推送。
 - 本计划只到"代码和单机测试完成"。设计第 7 节的上线步骤(测试床、放行 NB relay、网关上 observe/enforce、改 netplan)不在本计划内,每一步另行请用户批准。
 
@@ -42,16 +42,16 @@
 
 | 文件 | 职责 |
 |---|---|
-| `ovn_evpn_edge/config.py` | 注册选项;`load_settings()` 把字符串选项解析并校验成 `model.Settings` |
-| `ovn_evpn_edge/model.py` | 数据类型;纯函数 `compute_desired` |
-| `ovn_evpn_edge/state.py` | 状态文件:归属、缺席计时、上次报告;原子写入 |
-| `ovn_evpn_edge/kernel.py` | 用 pyroute2 查、加、删设备上的地址和路由 |
-| `ovn_evpn_edge/frr.py` | 调 `vtysh` 读运行配置、增删 `network` |
-| `ovn_evpn_edge/reconciler.py` | 比较、先加后删、归属、三种删除保护、observe |
-| `ovn_evpn_edge/nb.py` | NB IDL 连接(TLS)、变化通知、`snapshot()` |
-| `ovn_evpn_edge/agent.py` | 线程循环、合并事件、SIGHUP 重读、停止 |
-| `ovn_evpn_edge/cmd/main.py` | `ovn-evpn-edge` 入口,含 `status` 子命令 |
-| `etc/ovn-evpn-edge.conf.sample`、`etc/systemd/ovn-evpn-edge.service` | 部署样例 |
+| `ovn_evpn_offramp/config.py` | 注册选项;`load_settings()` 把字符串选项解析并校验成 `model.Settings` |
+| `ovn_evpn_offramp/model.py` | 数据类型;纯函数 `compute_desired` |
+| `ovn_evpn_offramp/state.py` | 状态文件:归属、缺席计时、上次报告;原子写入 |
+| `ovn_evpn_offramp/kernel.py` | 用 pyroute2 查、加、删设备上的地址和路由 |
+| `ovn_evpn_offramp/frr.py` | 调 `vtysh` 读运行配置、增删 `network` |
+| `ovn_evpn_offramp/reconciler.py` | 比较、先加后删、归属、三种删除保护、observe |
+| `ovn_evpn_offramp/nb.py` | NB IDL 连接(TLS)、变化通知、`snapshot()` |
+| `ovn_evpn_offramp/agent.py` | 线程循环、合并事件、SIGHUP 重读、停止 |
+| `ovn_evpn_offramp/cmd/main.py` | `ovn-evpn-offramp` 入口,含 `status` 子命令 |
+| `etc/ovn-evpn-offramp.conf.sample`、`etc/systemd/ovn-evpn-offramp.service` | 部署样例 |
 
 要改写的原代码用 `git show master:<路径>` 查看(任务 1 之后工作区里不再有)。
 
@@ -61,7 +61,7 @@
 
 **Files:**
 - Delete: `ovn_bgp_agent/`、`devstack/`、`playbooks/`、`roles/`、`zuul.d/`、`releasenotes/`、`doc/`、`tools/`、`etc/`(原内容)、`bindep.txt`、`.pre-commit-config.yaml`
-- Create: `ovn_evpn_edge/__init__.py`、`ovn_evpn_edge/config.py`、`ovn_evpn_edge/model.py`(本任务只放数据类型)、`ovn_evpn_edge/tests/__init__.py`、`ovn_evpn_edge/tests/unit/__init__.py`、`ovn_evpn_edge/tests/unit/test_config.py`
+- Create: `ovn_evpn_offramp/__init__.py`、`ovn_evpn_offramp/config.py`、`ovn_evpn_offramp/model.py`(本任务只放数据类型)、`ovn_evpn_offramp/tests/__init__.py`、`ovn_evpn_offramp/tests/unit/__init__.py`、`ovn_evpn_offramp/tests/unit/test_config.py`
 - Modify: `setup.cfg`、`requirements.txt`、`test-requirements.txt`、`tox.ini`、`.stestr.conf`、`.coveragerc`、`README.rst`
 
 **Interfaces:**
@@ -69,11 +69,11 @@
   - `Address(device: str, cidr: str)`,`cidr` 形如 `100.64.0.1/15`
   - `Route(dst: str, via: str, device: str)`
   - `Settings(mappings: dict[str, str], tenant_prefixes: tuple, pool_prefixes: tuple, protected_prefixes: tuple, static_pools: tuple[Address, ...])`,三个 `*_prefixes` 的元素是 `ipaddress` 网络对象
-- Produces(`config.py`):`register_opts() -> None`、`init(argv: list[str]) -> None`、`CONF`、`load_settings(conf) -> model.Settings`(格式错误抛 `ValueError`,消息里带出错的那一项)。`mode`、三个间隔和 `[edge]` 全部选项注册为 `mutable=True`。
+- Produces(`config.py`):`register_opts() -> None`、`init(argv: list[str]) -> None`、`CONF`、`load_settings(conf) -> model.Settings`(格式错误抛 `ValueError`,消息里带出错的那一项)。`mode`、三个间隔和 `[offramp]` 全部选项注册为 `mutable=True`。
 
 - [ ] **Step 1: 建虚拟环境并确认依赖在 Python 3.14 上能导入**
 
-Run: `python3.14 -m venv /var/tmp/ovn-evpn-edge-venv && /var/tmp/ovn-evpn-edge-venv/bin/pip install ovs ovsdbapp pyroute2 oslo.config oslo.log pbr flake8 && /var/tmp/ovn-evpn-edge-venv/bin/python -c "import ovsdbapp.backend.ovs_idl.connection, ovsdbapp.schema.ovn_northbound.impl_idl, pyroute2, oslo_config, oslo_log; print('ok')"`
+Run: `python3.14 -m venv /var/tmp/ovn-evpn-offramp-venv && /var/tmp/ovn-evpn-offramp-venv/bin/pip install ovs ovsdbapp pyroute2 oslo.config oslo.log pbr flake8 && /var/tmp/ovn-evpn-offramp-venv/bin/python -c "import ovsdbapp.backend.ovs_idl.connection, ovsdbapp.schema.ovn_northbound.impl_idl, pyroute2, oslo_config, oslo_log; print('ok')"`
 Expected: 输出 `ok`,且 `pip list` 里没有 eventlet。导入失败则停下报告,不要继续。
 
 - [ ] **Step 2: 写失败的测试 `test_config.py`**
@@ -85,11 +85,11 @@ def test_defaults(self):
     self.assertEqual(60, conf.reconcile_interval)
     self.assertEqual(15, conf.frr_reconcile_interval)
     self.assertEqual(30, conf.removal_hold_time)
-    self.assertEqual('/var/lib/ovn-evpn-edge/state.json', conf.state_file)
+    self.assertEqual('/var/lib/ovn-evpn-offramp/state.json', conf.state_file)
 
 def test_load_settings(self):
     conf = make_conf_from_text("""
-[edge]
+[offramp]
 network_device_mappings = neutron-f7b9:br-ext
 tenant_prefixes = 2001:db8:ef28:2a00:2:2::/96
 static_pools = 203.0.113.1/24:br-ext
@@ -108,7 +108,7 @@ def test_load_settings_rejects_bad_entries(self):
                  'static_pools = 203.0.113.1/24',          # device missing
                  'static_pools = 203.0.113.0/24:br-ext'):  # network address, not a host
         with self.assertRaises(ValueError):
-            config.load_settings(make_conf_from_text('[edge]\n' + text))
+            config.load_settings(make_conf_from_text('[offramp]\n' + text))
 
 def test_mode_choices(self):
     with self.assertRaises(Exception):
@@ -117,27 +117,27 @@ def test_mode_choices(self):
 
 - [ ] **Step 3: 运行,确认失败**
 
-Run: `$PY -m unittest ovn_evpn_edge.tests.unit.test_config -v`
-Expected: 失败,原因是 `ovn_evpn_edge` 不存在。
+Run: `$PY -m unittest ovn_evpn_offramp.tests.unit.test_config -v`
+Expected: 失败,原因是 `ovn_evpn_offramp` 不存在。
 
 - [ ] **Step 4: 删除旧目录,改打包文件,实现 `config.py` 和 `model.py` 的数据类型**
 
-`setup.cfg`:`name = ovn-evpn-edge`,`packages = ovn_evpn_edge`,`console_scripts` 只有 `ovn-evpn-edge = ovn_evpn_edge.cmd.main:main`,删掉 `ovn_bgp_agent.drivers` 和 `oslo.config.opts` 两段,分类器改成 3.12–3.14。`.stestr.conf` 的 `test_path` 改为 `./ovn_evpn_edge/tests/unit`。`tox.ini` 删 `functional` 里构建 OVS 的部分。`README.rst` 改写为三段:这是什么、怎么配置(指向样例文件)、怎么跑测试。
+`setup.cfg`:`name = ovn-evpn-offramp`,`packages = ovn_evpn_offramp`,`console_scripts` 只有 `ovn-evpn-offramp = ovn_evpn_offramp.cmd.main:main`,删掉 `ovn_bgp_agent.drivers` 和 `oslo.config.opts` 两段,分类器改成 3.12–3.14。`.stestr.conf` 的 `test_path` 改为 `./ovn_evpn_offramp/tests/unit`。`tox.ini` 删 `functional` 里构建 OVS 的部分。`README.rst` 改写为三段:这是什么、怎么配置(指向样例文件)、怎么跑测试。
 
 - [ ] **Step 5: 运行测试和 flake8,确认通过**
 
-Run: `$PY -m unittest ovn_evpn_edge.tests.unit.test_config -v && /var/tmp/ovn-evpn-edge-venv/bin/flake8 ovn_evpn_edge`
+Run: `$PY -m unittest ovn_evpn_offramp.tests.unit.test_config -v && /var/tmp/ovn-evpn-offramp-venv/bin/flake8 ovn_evpn_offramp`
 Expected: 4 个测试 OK,flake8 无输出。
 
-- [ ] **Step 6: 提交**(说明:`strip ovn-bgp-agent down to an empty ovn_evpn_edge package with config`)
+- [ ] **Step 6: 提交**(说明:`strip ovn-bgp-agent down to an empty ovn_evpn_offramp package with config`)
 
 ---
 
 ### Task 2: `compute_desired`
 
 **Files:**
-- Modify: `ovn_evpn_edge/model.py`
-- Test: `ovn_evpn_edge/tests/unit/test_model.py`、`ovn_evpn_edge/tests/unit/nb_fixture.py`
+- Modify: `ovn_evpn_offramp/model.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_model.py`、`ovn_evpn_offramp/tests/unit/nb_fixture.py`
 
 **Interfaces:**
 - Consumes: 任务 1 的 `Address`、`Route`、`Settings`
@@ -207,7 +207,7 @@ def test_empty_snapshot_is_empty_desired(self):
 
 每个只列了名字的测试:在 `real_shape()` 的基础上用 `dataclasses.replace` 改出注释里写的那一处,断言注释里写的结果。
 
-- [ ] **Step 3: 运行,确认失败**(`$PY -m unittest ovn_evpn_edge.tests.unit.test_model -v`,预期:`compute_desired` 未定义)
+- [ ] **Step 3: 运行,确认失败**(`$PY -m unittest ovn_evpn_offramp.tests.unit.test_model -v`,预期:`compute_desired` 未定义)
 - [ ] **Step 4: 实现 `compute_desired`**
 - [ ] **Step 5: 运行,确认 19 个测试全部通过;flake8 无输出**
 - [ ] **Step 6: 提交**(`model: derive gateway addresses, tenant v6 routes and BGP networks from an NB snapshot`)
@@ -217,8 +217,8 @@ def test_empty_snapshot_is_empty_desired(self):
 ### Task 3: 状态文件
 
 **Files:**
-- Create: `ovn_evpn_edge/state.py`
-- Test: `ovn_evpn_edge/tests/unit/test_state.py`
+- Create: `ovn_evpn_offramp/state.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_state.py`
 
 **Interfaces:**
 - Consumes: `model.Address`、`model.Route`
@@ -245,8 +245,8 @@ def test_save_creates_parent_directory(self):
 ### Task 4: 内核后端
 
 **Files:**
-- Create: `ovn_evpn_edge/kernel.py`
-- Test: `ovn_evpn_edge/tests/functional/__init__.py`、`ovn_evpn_edge/tests/functional/test_kernel.py`
+- Create: `ovn_evpn_offramp/kernel.py`
+- Test: `ovn_evpn_offramp/tests/functional/__init__.py`、`ovn_evpn_offramp/tests/functional/test_kernel.py`
 
 **Interfaces:**
 - Produces:
@@ -282,8 +282,8 @@ def test_missing_device_raises(self):           # every method on 'nosuchdev' ra
 
 - [ ] **Step 2: 运行,确认失败**
 
-Run: `systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-edge-venv/bin/python -m unittest ovn_evpn_edge.tests.functional.test_kernel -v`
-Expected: 失败,`ovn_evpn_edge.kernel` 不存在。(`unshare -n` 保证测试不碰本机网络;不带它不得运行这组测试,`setUpModule` 里检查当前命名空间没有默认路由,否则 `skipTest`。)
+Run: `systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-offramp-venv/bin/python -m unittest ovn_evpn_offramp.tests.functional.test_kernel -v`
+Expected: 失败,`ovn_evpn_offramp.kernel` 不存在。(`unshare -n` 保证测试不碰本机网络;不带它不得运行这组测试,`setUpModule` 里检查当前命名空间没有默认路由,否则 `skipTest`。)
 
 - [ ] **Step 3: 实现** → **Step 4: 同一命令,确认 11 个通过** → **Step 5: 提交**(`kernel: list, add and delete addresses and routes on one device`)
 
@@ -292,8 +292,8 @@ Expected: 失败,`ovn_evpn_edge.kernel` 不存在。(`unshare -n` 保证测试�
 ### Task 5: FRR 后端
 
 **Files:**
-- Create: `ovn_evpn_edge/frr.py`
-- Test: `ovn_evpn_edge/tests/unit/test_frr.py`
+- Create: `ovn_evpn_offramp/frr.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_frr.py`
 
 **Interfaces:**
 - Produces:
@@ -362,8 +362,8 @@ def test_run_failure_raises_frr_error(self):     # run raises CalledProcessError
 ### Task 6: 核对器
 
 **Files:**
-- Create: `ovn_evpn_edge/reconciler.py`
-- Test: `ovn_evpn_edge/tests/unit/test_reconciler.py`、`ovn_evpn_edge/tests/unit/fakes.py`
+- Create: `ovn_evpn_offramp/reconciler.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_reconciler.py`、`ovn_evpn_offramp/tests/unit/fakes.py`
 
 **Interfaces:**
 - Consumes: `Kernel`、`Frr` 的方法(任务 4、5),`State`(任务 3),`Desired`(任务 2)
@@ -434,8 +434,8 @@ def test_restart_changes_nothing(self):
 ### Task 7: NB 客户端
 
 **Files:**
-- Create: `ovn_evpn_edge/nb.py`
-- Test: `ovn_evpn_edge/tests/unit/test_nb.py`
+- Create: `ovn_evpn_offramp/nb.py`
+- Test: `ovn_evpn_offramp/tests/unit/test_nb.py`
 
 **Interfaces:**
 - Consumes: `model.Snapshot` 及其组成类型
@@ -481,8 +481,8 @@ def test_source_contains_no_nb_writes(self):
 ### Task 8: Agent、命令行入口和部署样例
 
 **Files:**
-- Create: `ovn_evpn_edge/agent.py`、`ovn_evpn_edge/cmd/__init__.py`、`ovn_evpn_edge/cmd/main.py`、`etc/ovn-evpn-edge.conf.sample`、`etc/systemd/ovn-evpn-edge.service`
-- Test: `ovn_evpn_edge/tests/unit/test_agent.py`、`ovn_evpn_edge/tests/unit/test_main.py`
+- Create: `ovn_evpn_offramp/agent.py`、`ovn_evpn_offramp/cmd/__init__.py`、`ovn_evpn_offramp/cmd/main.py`、`etc/ovn-evpn-offramp.conf.sample`、`etc/systemd/ovn-evpn-offramp.service`
+- Test: `ovn_evpn_offramp/tests/unit/test_agent.py`、`ovn_evpn_offramp/tests/unit/test_main.py`
 
 **Interfaces:**
 - Consumes: `config.load_settings`、`compute_desired`、`Reconciler.run`、`State.load`、`NbClient`、`Kernel`、`Frr`
@@ -494,14 +494,14 @@ def test_source_contains_no_nb_writes(self):
     - `reload() -> None`:`conf.mutate_config_files()` 后重新 `load_settings`;失败则保留旧设置并记错误,不抛出;成功后触发一次核对
     - `run() -> None`:阻塞;启动 NB 客户端,然后循环:被 `notify()` 唤醒后等 `DEBOUNCE` 秒再做一次完整核对;距上次完整核对满 `reconcile_interval` 做一次完整核对;距上次 FRR 核对满 `frr_reconcile_interval` 做一次 `frr_only` 核对
     - `stop() -> None`:让 `run()` 返回;不调用任何后端的写方法
-  - `main(argv: list[str] | None = None) -> int`:`ovn-evpn-edge [--config-file F] [status]`。没有 `status` 时运行 agent,`SIGHUP` → `agent.reload()`,`SIGTERM`/`SIGINT` → `agent.stop()`;启动时配置非法 → 打印错误并返回 2。带 `status` 时读 `state_file` 打印上次报告并返回 0,状态文件不存在返回 1。
+  - `main(argv: list[str] | None = None) -> int`:`ovn-evpn-offramp [--config-file F] [status]`。没有 `status` 时运行 agent,`SIGHUP` → `agent.reload()`,`SIGTERM`/`SIGINT` → `agent.stop()`;启动时配置非法 → 打印错误并返回 2。带 `status` 时读 `state_file` 打印上次报告并返回 0,状态文件不存在返回 1。
   - `format_status(report: dict, now: float) -> str`
 
 `reconcile_once` 的逻辑:`nb.synced()` 为真 → `desired = compute_desired(nb.snapshot(), settings)` 并记为"上一次已知的应有状态";为假 → 用上一次已知的(进程启动以来还没有过则为 `None`),并以 `nb_synced=False` 调 `Reconciler.run`。`devices` = `mappings` 的值加上 `static_pools` 的设备。`enforce` = `conf.mode == 'enforce'`。核对里任何未预料的异常记日志后吞掉,循环继续。
 
-`ovn-evpn-edge.service`:`Type=simple`、`ExecStart=/opt/ovn-evpn-edge/bin/ovn-evpn-edge --config-file /etc/ovn-evpn-edge/ovn-evpn-edge.conf`、`ExecReload=/bin/kill -HUP $MAINPID`、`Restart=on-failure`、`User=root`、`SupplementaryGroups=frrvty`、`CapabilityBoundingSet=CAP_NET_ADMIN`、`AmbientCapabilities=CAP_NET_ADMIN`、`NoNewPrivileges=yes`、`StateDirectory=ovn-evpn-edge`、`After=frr.service network-online.target`。没有 `ExecStop`,没有 `BindsTo=`/`PartOf=`(不得让 agent 的启停牵动 FRR 或网络)。
+`ovn-evpn-offramp.service`:`Type=simple`、`ExecStart=/opt/ovn-evpn-offramp/bin/ovn-evpn-offramp --config-file /etc/ovn-evpn-offramp/ovn-evpn-offramp.conf`、`ExecReload=/bin/kill -HUP $MAINPID`、`Restart=on-failure`、`User=root`、`SupplementaryGroups=frrvty`、`CapabilityBoundingSet=CAP_NET_ADMIN`、`AmbientCapabilities=CAP_NET_ADMIN`、`NoNewPrivileges=yes`、`StateDirectory=ovn-evpn-offramp`、`After=frr.service network-online.target`。没有 `ExecStop`,没有 `BindsTo=`/`PartOf=`(不得让 agent 的启停牵动 FRR 或网络)。
 
-`ovn-evpn-edge.conf.sample`:设计 6.1 的全部选项和注释,值用文档保留地址段(`192.0.2.0/24`、`2001:db8::/32`),不出现任何真实地址。
+`ovn-evpn-offramp.conf.sample`:设计 6.1 的全部选项和注释,值用文档保留地址段(`192.0.2.0/24`、`2001:db8::/32`),不出现任何真实地址。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -536,13 +536,13 @@ def test_format_status_shows_conflicts_errors_and_pending(self):
 
 - [ ] **Step 5: 全量验证**
 
-Run: `$PY -m unittest discover -s ovn_evpn_edge/tests/unit -t . -v && systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-edge-venv/bin/python -m unittest ovn_evpn_edge.tests.functional.test_kernel -v && /var/tmp/ovn-evpn-edge-venv/bin/flake8 ovn_evpn_edge && systemd-analyze verify etc/systemd/ovn-evpn-edge.service; grep -rn 'eventlet\|oslo_service\|privsep\|stevedore\|neutron_lib\|jinja2\|ovn_bgp_agent' ovn_evpn_edge setup.cfg requirements.txt`
+Run: `$PY -m unittest discover -s ovn_evpn_offramp/tests/unit -t . -v && systemd-run --scope -q -p MemoryMax=8G timeout 300 unshare -n /var/tmp/ovn-evpn-offramp-venv/bin/python -m unittest ovn_evpn_offramp.tests.functional.test_kernel -v && /var/tmp/ovn-evpn-offramp-venv/bin/flake8 ovn_evpn_offramp && systemd-analyze verify etc/systemd/ovn-evpn-offramp.service; grep -rn 'eventlet\|oslo_service\|privsep\|stevedore\|neutron_lib\|jinja2\|ovn_bgp_agent' ovn_evpn_offramp setup.cfg requirements.txt`
 Expected: 全部测试 OK;flake8 无输出;`systemd-analyze` 只允许报"可执行文件不存在";最后的 `grep` 没有任何输出。
 
 - [ ] **Step 6: 用真实入口冒烟一次**
 
-Run: 写一份临时配置(`ovn_nb_connection = tcp:127.0.0.1:1`、`state_file` 指向临时目录、`mode = observe`),在 `unshare -n` 里启动 `ovn-evpn-edge --config-file <它>`,5 秒后发 `SIGHUP`,再 3 秒后发 `SIGTERM`。
-Expected: 进程在 2 秒内以 0 退出;日志里有"NB not connected"一类的重试信息和一次重读配置的记录,没有回溯;`ovn-evpn-edge --config-file <它> status` 返回 0 并显示 `nb_synced: false`。
+Run: 写一份临时配置(`ovn_nb_connection = tcp:127.0.0.1:1`、`state_file` 指向临时目录、`mode = observe`),在 `unshare -n` 里启动 `ovn-evpn-offramp --config-file <它>`,5 秒后发 `SIGHUP`,再 3 秒后发 `SIGTERM`。
+Expected: 进程在 2 秒内以 0 退出;日志里有"NB not connected"一类的重试信息和一次重读配置的记录,没有回溯;`ovn-evpn-offramp --config-file <它> status` 返回 0 并显示 `nb_synced: false`。
 
 - [ ] **Step 7: 提交**(`agent: event-debounced reconcile loop, reload on SIGHUP, status command, deployment samples`)
 

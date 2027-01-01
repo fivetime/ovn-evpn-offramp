@@ -1,0 +1,25 @@
+# Stopping the agent changes neither the kernel nor FRR, and neither depends on
+# the agent: do not add ExecStop=, ExecStopPost=, BindsTo= or PartOf=.
+[Unit]
+Description=OVN EVPN off-ramp
+After=frr.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/ovn-evpn-offramp/bin/ovn-evpn-offramp --config-file /etc/ovn-evpn-offramp/ovn-evpn-offramp.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# A reload before the agent has set up its signal handlers ends it.
+RestartForceExitStatus=SIGHUP
+# Let a running vtysh finish: the agent must know what it has added.
+KillMode=mixed
+User=root
+SupplementaryGroups=frrvty
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+StateDirectory=ovn-evpn-offramp
+
+[Install]
+WantedBy=multi-user.target

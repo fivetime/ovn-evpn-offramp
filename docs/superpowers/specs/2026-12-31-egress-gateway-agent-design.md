@@ -1,4 +1,4 @@
-# ovn-evpn-edge:出口网关自动配置 agent 设计
+# ovn-evpn-offramp:出口网关自动配置 agent 设计
 
 日期:2026-12-31
 状态:已批准(用户 2026-12-31)
@@ -122,7 +122,7 @@ bgp_as = 4200000001
 ovn_nb_connection = ssl:192.0.2.10:6641
 ovn_nb_private_key / ovn_nb_certificate / ovn_nb_ca_cert = …
 
-[edge]
+[offramp]
 # 外部网络(NB 里的 Logical_Switch 名)对应网关上的设备
 external_network_devices = neutron-00000000-0000-0000-0000-000000000000:br-ext
 # 允许加路由的租户 IPv6 网段;空 = 不加任何租户路由
@@ -204,7 +204,7 @@ IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
   网段(或同一个地址)有替代对象时,替代的装好以后才删旧的;只有旧对象本身
   挡着新对象时才先删后加。
 - 归属:agent 加的每个对象记入状态文件
-  `/var/lib/ovn-evpn-edge/state.json`;路由另外用专用的路由协议号标记,方便
+  `/var/lib/ovn-evpn-offramp/state.json`;路由另外用专用的路由协议号标记,方便
   人工用 `ip route show proto` 查看。**只删除状态文件里有记录的对象。** 已经
   存在、不是 agent 加的对象(例如 netplan 里现有的地址)视为满足,不记录、
   也永不删除。只有确实由本进程新建或改动的对象才记录:列出之后、添加之前
@@ -237,13 +237,13 @@ IPv6 租户路由、不新增任何 `network` 语句(现有三条已覆盖)。
   就报错退出(返回 2)。`status` 不加锁。
 - 改配置不需要重启:`systemctl reload`(SIGHUP)重新读取配置文件并立即
   核对一次。
-- 状态:`ovn-evpn-edge status` 打印应有状态、实际状态、差异、上次核对时间;
+- 状态:`ovn-evpn-offramp status` 打印应有状态、实际状态、差异、上次核对时间;
   同样内容写入状态文件。上次全量核对之后单独做的 FRR 核对显示在 `frr_check`
   下。日志进 journald。
 
 ### 6.6 代码结构
 
-包改名为 `ovn_evpn_edge`,入口 `ovn-evpn-edge`。
+包改名为 `ovn_evpn_offramp`,入口 `ovn-evpn-offramp`。
 
 | 文件 | 内容 | 来源 |
 |---|---|---|
@@ -301,7 +301,7 @@ release notes;对应单测。
 - **连接 NB 用的证书**:网关不在 K8s 里,需要从 OVN 的 CA 单独签一张客户端
   证书放到网关上。这是部署步骤,和放行 NB relay 一起批准。(我的决定)
 - **路由协议号**:agent 加的路由用固定的自定义协议号 201。仓库里的
-  `etc/iproute2/rt_protos.d/ovn-evpn-edge.conf` 给它登记名字 `ovn-evpn-edge`,
+  `etc/iproute2/rt_protos.d/ovn-evpn-offramp.conf` 给它登记名字 `ovn-evpn-offramp`,
   部署时放到 `/etc/iproute2/rt_protos.d/`。(我的决定)
 - 租户网段如果落在 frr.conf 现有汇总之外,agent 会加路由但公网回程没有
   宣告,此时在状态里报警,不自动加宣告。(我的决定)

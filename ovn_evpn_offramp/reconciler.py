@@ -1,0 +1,755 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Bring what the backends configure to the desired state, carefully.
+
+What is missing is added first. Only what the state file records as added by
+the agent is ever deleted, and only if all of these agree:
+
+* the OVN NB database is synchronised;
+* the object has been unwanted for the hold time;
+* the deletes at once are not suspicious, which they are if they are many, the
+  last ones of their kind, or include an address, whose loss would cut off a
+  whole pool; unless every one of them has been unwanted for BULK_PERSIST
+  seconds longer than the hold time;
+* what replaces it, if anything does, is installed.
+
+A route the agent has added also stays, unchanged, while several routers claim
+its destination: a tenant could otherwise take away the route of another one.
+
+A partial run looks at some kinds of objects only and neither adds nor deletes
+any others. As deletes have an order, it deletes a kind only if it looks at all
+those that go before it as well. One that can delete something evaluates the
+guards for the objects of all kinds, or it would delete what a full run has
+just refused to. One that cannot leaves the guards and their timers alone.
+
+Only time in which the guards were evaluated counts for both waits: after
+a gap of more than GUARD_GAP seconds, unless the caller sets another limit,
+they start over. They hold wall clock times, so that they survive a restart,
+but are moved along when the wall clock is set.
+"""
+
+import collections
+import dataclasses
+import ipaddress
+import logging
+import time
+
+from ovn_evpn_offramp.backends import base
+
+LOG = logging.getLogger(__name__)
+
+# More deletes at once than this, and than half of what the agent owns, are
+# refused until each of them has been due for BULK_PERSIST seconds; see
+# _is_bulk() for what else is.
+BULK_MIN = 3
+BULK_PERSIST = 600
+# Seconds between two runs that evaluate the delete guards, after which
+# nothing is known about the time in between; the default of run().
+GUARD_GAP = 180
+
+# Report lists that are logged when an entry is new.
+_LOGGED = {'added': logging.INFO, 'deleted': logging.INFO,
+           'would_add': logging.INFO, 'would_delete': logging.INFO,
+           'held': logging.INFO, 'refused': logging.ERROR,
+           'contested': logging.WARNING,
+           'conflicts': logging.WARNING, 'errors': logging.ERROR,
+           'problems': logging.WARNING}
+
+
+@dataclasses.dataclass
+class Report:
+    """What one run saw and did.
+
+    Every list holds sorted, human-readable strings. ``desired`` and
+    ``actual`` map 'addresses', 'routes' and 'announcements' to such lists;
+    ``actual`` is what was there before the run changed anything, without the
+    parts that were not or could not be listed. ``contested`` has the routes
+    of the agent that only stay because several routers claim the destination.
+    """
+
+    time: float
+    enforce: bool
+    nb_synced: bool
+    added: list[str] = dataclasses.field(default_factory=list)
+    deleted: list[str] = dataclasses.field(default_factory=list)
+    would_add: list[str] = dataclasses.field(default_factory=list)
+    would_delete: list[str] = dataclasses.field(default_factory=list)
+    held: list[str] = dataclasses.field(default_factory=list)
+    refused: list[str] = dataclasses.field(default_factory=list)
+    contested: list[str] = dataclasses.field(default_factory=list)
+    conflicts: list[str] = dataclasses.field(default_factory=list)
+    errors: list[str] = dataclasses.field(default_factory=list)
+    problems: list[str] = dataclasses.field(default_factory=list)
+    desired: dict | None = None
+    actual: dict = dataclasses.field(default_factory=dict)
+
+    def to_dict(self):
+        return dataclasses.asdict(self)
+
+
+def _text(obj):
+    """Name an object in a report: an announcement is a plain prefix."""
+    return obj if isinstance(obj, str) else repr(obj)
+
+
+def _texts(objects):
+    return sorted(_text(obj) for obj in objects)
+
+
+def _scope(obj):
+    """Return the device of an object, None for an announcement."""
+    return getattr(obj, 'device', None)
+
+
+def _deletable(kinds):
+    """Return the kinds that a run that looks at these kinds may delete.
+
+    Deletes go from the last kind to the first, and what is earlier in that
+    order must not be left behind.
+    """
+    return {kind for i, kind in enumerate(base.KINDS)
+            if kinds.issuperset(base.KINDS[i:])}
+
+
+def _covered(prefix, announcements):
+    """Whether one of the announcements equals or contains the prefix."""
+    inner = ipaddress.ip_network(prefix)
+    return any(inner.version == outer.version and inner.subnet_of(outer)
+               for outer in map(ipaddress.ip_network, announcements))
+
+
+class _Actual:
+    """What is installed, for the parts that could be listed.
+
+    A part is a kind of object together with a device, or with None for the
+    announcements. An object of a part that is not listed may or may not
+    exist, so it must be neither added nor deleted.
+    """
+
+    def __init__(self):
+        self._parts = {}
+
+    def set_part(self, kind, scope, objects):
+        self._parts[kind, scope] = set(objects)
+
+    def drop_part(self, kind, scope):
+        del self._parts[kind, scope]
+
+    def listed(self, kind, obj):
+        return (kind, _scope(obj)) in self._parts
+
+    def objects(self, kind):
+        """Return the listed objects of a kind, None if no part is listed."""
+        parts = [objects for (part_kind, _), objects in self._parts.items()
+                 if part_kind == kind]
+        return set().union(*parts) if parts else None
+
+    def has(self, kind, obj):
+        return obj in self._parts.get((kind, _scope(obj)), ())
+
+    def add(self, kind, obj):
+        self._parts[kind, _scope(obj)].add(obj)
+
+    def discard(self, kind, obj):
+        self._parts[kind, _scope(obj)].discard(obj)
+
+
+class Reconciler:
+    """Compares the desired state with the actual one and acts on it.
+
+    Not thread-safe: the caller must not let two runs overlap.
+
+    :param backends: maps every kind of base.KINDS, which are also the names
+                     of the attributes of State and Desired, to the Backend
+                     in charge of it.
+    :raises ValueError: if a kind has no backend that serves it, or if its
+                        backend does not list it per device although it is
+                        managed like that, or the other way round.
+    """
+
+    def __init__(self, backends, state, now=time.time,
+                 monotonic=time.monotonic):
+        for kind in base.KINDS:
+            if kind not in backends:
+                raise ValueError('no backend for %s' % kind)
+            if kind not in backends[kind].kinds:
+                raise ValueError('the %s backend has no %s'
+                                 % (backends[kind].name, kind))
+            reason = base.scope_error(backends[kind], kind)
+            if reason:
+                raise ValueError(reason)
+        self.backends = dict(backends)
+        self.state = state
+        self._now = now
+        self._monotonic = monotonic
+        # How far the wall clock was ahead of the monotonic one when the
+        # guards were last evaluated by this process.
+        self._clock_offset = None
+        # By the kinds of a partial run, as such a run does not see
+        # everything; None for full runs.
+        self._logged = {}
+        # Whether the current run has called a backend to change something.
+        self._wrote = False
+
+    def run(self, desired, *, devices, nb_synced, enforce, hold_time,
+            kinds=None, guard_gap=GUARD_GAP):
+        """Reconcile once and save the state file.
+
+        A partial run that has written nothing to a backend does not save it
+        again only to record that it took place.
+
+        Errors of the backends and of saving the state are reported, not
+        raised. Any other exception propagates, and the state is then not
+        saved. The caller must keep the same State object, which knows what
+        was added so far, and run again.
+
+        :param desired: the Desired state, or None if it is not known yet;
+                        then what the agent owns is restored and nothing else
+                        is done.
+        :param devices: names of the devices that may be touched.
+        :param nb_synced: whether desired is based on current NB data;
+                          nothing is deleted otherwise.
+        :param enforce: False to only report what would be done.
+        :param hold_time: seconds an object must be unwanted to be deleted.
+        :param kinds: the kinds to look at, a set that is not empty; None for
+                      all of them. The others are neither added nor deleted.
+                      A kind is only deleted if all that are deleted before
+                      it are looked at as well. Without the announcements,
+                      which go first, nothing is deleted and the delete
+                      guards are not evaluated.
+        :param guard_gap: seconds without an evaluation of the delete guards
+                          after which their timers start over; must be longer
+                          than the interval between runs.
+        :returns: a Report. The state file has that of the last full run,
+                  which is one with kinds=None, and under 'partial' the last
+                  one of the later partial runs for each set of kinds, by
+                  their sorted names joined with '+'.
+        :raises ValueError: if kinds is empty or has an unknown kind.
+        """
+        full = kinds is None
+        kinds = frozenset(base.KINDS if kinds is None else kinds)
+        if not kinds or not kinds.issubset(base.KINDS):
+            raise ValueError('cannot reconcile the kinds %s' % sorted(kinds))
+        partial = None if full else '+'.join(sorted(kinds))
+        self._wrote = False
+        report = Report(time=self._now(), enforce=enforce,
+                        nb_synced=nb_synced)
+        # Read together with the time, before anything that takes long.
+        clock_offset = report.time - self._monotonic()
+        if self.state.load_error:
+            report.errors.append('state file not usable, nothing in it is '
+                                 'owned any more: %s' % self.state.load_error)
+        if desired is not None:
+            report.problems.extend(desired.problems)
+            report.desired = {kind: _texts(getattr(desired, kind))
+                              for kind in base.KINDS}
+
+        actual = self._list_all(devices, kinds, report)
+        for kind in base.KINDS:
+            objects = actual.objects(kind)
+            if objects is not None:
+                report.actual[kind] = _texts(objects)
+        wanted = self._wanted(desired, actual)
+        for route in self._contested(desired):
+            wanted['routes'].add(route)
+            report.contested.append('%s: kept as it is, more than one router '
+                                    'claims the destination' % _text(route))
+        self._report_unconfigured(wanted, devices, report)
+
+        deletable = _deletable(kinds)
+        failed_swaps = {}
+        failed = self._add_missing(wanted, actual, enforce, failed_swaps,
+                                   report)
+        if deletable and desired is not None and nb_synced:
+            unwanted = [(kind, obj) for kind in reversed(base.KINDS)
+                        for obj in sorted(self._owned(kind) - wanted[kind],
+                                          key=repr)
+                        if self._configured(obj, devices)]
+            if enforce:
+                self._start_guards(report.time, clock_offset, guard_gap)
+                if self._delete_unwanted(unwanted, wanted, actual, devices,
+                                         deletable, hold_time, report):
+                    # What was in the way of an addition may be gone.
+                    failed = self._add_missing(wanted, actual, enforce,
+                                               failed_swaps, report)
+            else:
+                report.would_delete.extend(
+                    _text(obj) for kind, obj in unwanted
+                    if kind in deletable and actual.has(kind, obj))
+        report.conflicts.extend(failed.conflicts)
+        report.errors.extend(failed.errors)
+        if enforce and deletable:
+            self._forget_stale_timers()
+        if desired is not None:
+            self._report_unannounced(desired, actual, report)
+
+        self._finish(report, partial)
+        return report
+
+    def _owned(self, kind):
+        return getattr(self.state, kind)
+
+    @staticmethod
+    def _configured(obj, devices):
+        return _scope(obj) is None or _scope(obj) in devices
+
+    # Looking
+
+    def _list_all(self, devices, kinds, report):
+        actual = _Actual()
+        kinds = [kind for kind in base.KINDS if kind in kinds]
+        scoped = [kind for kind in kinds
+                  if kind in self.backends[kind].capabilities.scoped]
+        for device in sorted(devices):
+            listed = {}
+            for kind in scoped:
+                backend = self.backends[kind]
+                try:
+                    listed[kind] = backend.list(kind, device)
+                except base.ScopeNotFound as e:
+                    # Reported once, and nothing on the device is touched.
+                    report.errors.append('%s: %s' % (backend.name, e))
+                    listed.clear()
+                    break
+                except base.BackendError as e:
+                    report.errors.append('%s: %s' % (backend.name, e))
+            for kind, objects in listed.items():
+                actual.set_part(kind, device, objects)
+        for kind in kinds:
+            if kind in scoped:
+                continue
+            backend = self.backends[kind]
+            try:
+                actual.set_part(kind, None, backend.list(kind, None))
+            except base.BackendError as e:
+                report.errors.append('%s: %s' % (backend.name, e))
+        return actual
+
+    def _list_again(self, kind, scope, actual):
+        """Update a part after a change.
+
+        If that fails, the part is no longer listed, so that nothing else is
+        changed there in this run.
+
+        :returns: the error, None if there was none.
+        """
+        try:
+            actual.set_part(kind, scope, self.backends[kind].list(kind, scope))
+        except base.BackendError as e:
+            actual.drop_part(kind, scope)
+            return e
+        return None
+
+    def _wanted(self, desired, actual):
+        """Return what should be there, as a set for each kind."""
+        source = self.state if desired is None else desired
+        wanted = {kind: set(getattr(source, kind)) for kind in base.KINDS}
+        # What somebody else announces already need not be announced.
+        foreign = ((actual.objects('announcements') or set()) -
+                   self.state.announcements)
+        wanted['announcements'] = {
+            prefix for prefix in wanted['announcements']
+            if not _covered(prefix, foreign)}
+        return wanted
+
+    def _contested(self, desired):
+        """Return the routes we own that lead to a contested destination.
+
+        Whatever their next hop is: who came first keeps the traffic.
+        """
+        if desired is None:
+            return set()
+        destinations = {route.dst for route in desired.contested}
+        return {route for route in self.state.routes - desired.routes
+                if route.dst in destinations}
+
+    def _report_unconfigured(self, wanted, devices, report):
+        for kind in base.KINDS:
+            for obj in self._owned(kind) | wanted[kind]:
+                if not self._configured(obj, devices):
+                    report.problems.append('%s: left alone, the device is '
+                                           'not configured' % _text(obj))
+
+    @staticmethod
+    def _report_unannounced(desired, actual, report):
+        announcements = actual.objects('announcements')
+        if announcements is None:
+            return
+        for route in desired.routes:
+            if not _covered(route.dst, announcements):
+                report.problems.append('%s: no BGP announcement covers '
+                                       'the destination, so there is no way '
+                                       'back from outside' % _text(route))
+
+    # Adding
+
+    def _add_missing(self, wanted, actual, enforce, failed_swaps, report):
+        """Add what is wanted and not there.
+
+        :param failed_swaps: see _add_route(); the same dict for all attempts
+                             of a run.
+        :returns: a Report with only the conflicts and errors, so that those
+                  of a first attempt can be dropped for those of a second.
+        """
+        # The other lists are shared with the report.
+        attempt = dataclasses.replace(report, conflicts=[], errors=[])
+        for kind in base.KINDS:
+            for obj in sorted(wanted[kind], key=repr):
+                if not actual.listed(kind, obj):
+                    continue
+                if kind == 'routes':
+                    self._add_route(obj, actual, enforce, failed_swaps,
+                                    attempt)
+                elif actual.has(kind, obj):
+                    continue
+                elif not enforce:
+                    attempt.would_add.append(_text(obj))
+                else:
+                    self._add(self.backends[kind].add, kind, obj, actual,
+                              attempt)
+        return attempt
+
+    def _add_route(self, route, actual, enforce, failed_swaps, report):
+        """Add a route, or change the one we have to its destination.
+
+        :param failed_swaps: maps the routes for which _swap_route() failed in
+                             this run to a Report with the reasons. It is not
+                             tried again, as it interrupts the traffic.
+        """
+        if route in failed_swaps:
+            report.conflicts.extend(failed_swaps[route].conflicts)
+            report.errors.extend(failed_swaps[route].errors)
+            return
+        backend = self.backends['routes']
+        others = {other for other in actual.objects('routes')
+                  if other.dst == route.dst and other != route}
+        if others:
+            # Only a route of our own on the same device may be changed.
+            if (actual.has('routes', route) or len(others) > 1 or
+                    not others <= self.state.routes or
+                    next(iter(others)).device != route.device):
+                report.conflicts.append('%s: there is %s' % (
+                    _text(route), ', '.join(_texts(others))))
+                return
+        elif actual.has('routes', route):
+            return
+
+        if not enforce:
+            report.would_add.append(_text(route))
+            return
+        if not others:
+            there = self._add(backend.add, 'routes', route, actual, report)
+        elif 'routes' in backend.capabilities.replace:
+            there = self._add(backend.replace, 'routes', route, actual, report)
+        else:
+            swap = dataclasses.replace(report, conflicts=[], errors=[])
+            there = self._swap_route(*others, route, actual, swap)
+            report.conflicts.extend(swap.conflicts)
+            report.errors.extend(swap.errors)
+            if not there:
+                failed_swaps[route] = swap
+        if there:
+            # This is now the only route to the destination, so any other one
+            # we own is gone. Restoring it later would undo the change.
+            for other in {other for other in self.state.routes
+                          if other.dst == route.dst and other != route}:
+                self.state.routes.discard(other)
+            for other in others:
+                actual.discard('routes', other)
+
+    def _swap_route(self, old, new, actual, report):
+        """Replace our route where the backend cannot do it in place.
+
+        This is a change and no withdrawal, so there is no hold time. If the
+        new route cannot be added, the old one is put back.
+
+        :returns: whether the new route is there now.
+        """
+        backend = self.backends['routes']
+        self._wrote = True
+        try:
+            backend.remove('routes', old)
+        except base.BackendError as e:
+            report.errors.append('%s: cannot be removed for %s: %s' % (
+                _text(old), _text(new), e))
+            return False
+        actual.discard('routes', old)
+        if self._add(backend.add, 'routes', new, actual, report):
+            return True
+
+        try:
+            ours = backend.add('routes', old)
+            actual.add('routes', old)
+        except base.BackendError as e:
+            report.errors.append('%s: cannot be put back: %s' % (_text(old),
+                                                                 e))
+            # It may be there all the same. Only give it up if it is not.
+            failure = self._list_again('routes', old.device, actual)
+            ours = failure is not None or actual.has('routes', old)
+        if not ours:
+            # Either it is gone, or it was not removed or is there again
+            # because it is somebody else's.
+            report.errors.append('%s: not owned any more, it is gone or '
+                                 'somebody else\'s' % _text(old))
+            self.state.routes.discard(old)
+        return False
+
+    def _add(self, add, kind, obj, actual, report):
+        """Add an object that was not there when we looked.
+
+        It becomes ours only if this has created it: somebody else may have
+        added the same one in the meantime.
+
+        :param add: the method of the backend that does it.
+        :returns: whether the object is there now.
+        """
+        self._wrote = True
+        try:
+            created = add(kind, obj)
+        except base.Conflict as e:
+            report.conflicts.append('%s: %s' % (_text(obj), e))
+            return False
+        except base.BackendError as e:
+            report.errors.append('%s: %s' % (_text(obj), e))
+            return False
+        actual.add(kind, obj)
+        if created:
+            self._owned(kind).add(obj)
+            report.added.append(_text(obj))
+        return True
+
+    # Deleting
+
+    def _start_guards(self, now, clock_offset, guard_gap):
+        """Start the timers over if the guards were not evaluated lately.
+
+        That is also so if the last time is in the future, because the clock
+        was set back while the agent was not running.
+        """
+        self._follow_clock(clock_offset)
+        checked = self.state.guard_checked
+        if checked is None or not 0 <= now - checked <= guard_gap:
+            self.state.missing_since.clear()
+        self.state.guard_checked = now
+
+    def _follow_clock(self, offset):
+        """Move the timers by what the wall clock was set since last time.
+
+        The time measured with them is then that of the monotonic clock.
+
+        :param offset: how far the wall clock is ahead of that now.
+        """
+        if self._clock_offset is not None:
+            step = offset - self._clock_offset
+            timers = self.state.missing_since
+            for key in timers:
+                timers[key] += step
+            if self.state.guard_checked is not None:
+                self.state.guard_checked += step
+        self._clock_offset = offset
+
+    def _delete_unwanted(self, unwanted, wanted, actual, devices, deletable,
+                         hold_time, report):
+        """Delete the unwanted objects the guards let through.
+
+        :param unwanted: (kind, object) pairs of what we own, in the order of
+                         deletion.
+        :param deletable: the kinds this run may delete. The others only
+                          count for the guards.
+        :returns: whether something is gone that can be in the way of an
+                  addition.
+        """
+        due = self._due(unwanted, hold_time, report)
+        # Objects on unconfigured devices cannot be deleted: leave them out.
+        owned = collections.Counter(
+            kind for kind in base.KINDS for obj in self._owned(kind)
+            if self._configured(obj, devices))
+        # What is already gone counts as well: that so much is unwanted is
+        # what makes the desired state suspicious.
+        if self._refuse_bulk(due, owned, hold_time, report):
+            return False
+
+        deleted = []
+        for kind, obj in due:
+            if kind not in deletable or not actual.listed(kind, obj):
+                continue
+            if not actual.has(kind, obj):
+                LOG.info('%s: not wanted and already gone', _text(obj))
+                self._owned(kind).discard(obj)
+                continue
+            awaited = self._awaited_replacement(kind, obj, wanted, actual)
+            if awaited is not None:
+                report.held.append('%s: kept until its replacement is '
+                                   'installed: %s' % (_text(obj),
+                                                      _text(awaited)))
+                continue
+            self._wrote = True
+            try:
+                self.backends[kind].remove(kind, obj)
+            except base.BackendError as e:
+                report.errors.append('%s: %s' % (_text(obj), e))
+            else:
+                deleted.append((kind, obj))
+        return self._confirm_deleted(deleted, actual, report)
+
+    @staticmethod
+    def _awaited_replacement(kind, obj, wanted, actual):
+        """Return what is to replace an unwanted object but is not there.
+
+        That is a route to the same destination, or the same IP address on
+        the same device. None if there is no such object, and also if it is
+        the unwanted object itself that is in its way.
+        """
+        if kind == 'announcements':
+            return None
+        for new in wanted[kind] - {obj}:
+            if actual.has(kind, new):
+                continue
+            if kind == 'routes':
+                if new.dst != obj.dst:
+                    continue
+                # A route on another device cannot be replaced in place.
+                others = {route for route in actual.objects('routes')
+                          if route.dst == obj.dst}
+                in_the_way = new.device != obj.device and others == {obj}
+            else:
+                ip = ipaddress.ip_interface(obj.cidr).ip
+                if (new.device != obj.device or
+                        ipaddress.ip_interface(new.cidr).ip != ip):
+                    continue
+                # A device takes an IPv6 address once, whatever the prefix
+                # length, but an IPv4 address once for each length.
+                in_the_way = ip.version == 6
+            if not (in_the_way and actual.listed(kind, new)):
+                return new
+        return None
+
+    def _due(self, unwanted, hold_time, report):
+        """Update the hold timers and return what has passed the hold time.
+
+        The timers do not depend on what this run can list or delete: the
+        result also has objects of the kinds that a partial run leaves alone
+        and of those that could not be listed, so that the bulk guard sees
+        them. If the announcements could not be listed, one is unwanted only
+        if it is not desired.
+        """
+        timers = self.state.missing_since
+        for key in set(timers) - {repr(obj) for _, obj in unwanted}:
+            del timers[key]
+
+        due = []
+        for kind, obj in unwanted:
+            # Not later than now, should the clock have been set back.
+            since = min(timers.get(repr(obj), report.time), report.time)
+            timers[repr(obj)] = since
+            if report.time - since < hold_time:
+                report.held.append('%s: not wanted any more, deleted after '
+                                   '%g s' % (_text(obj), hold_time))
+            else:
+                due.append((kind, obj))
+        return due
+
+    @staticmethod
+    def _is_bulk(due, owned):
+        """Whether these deletes look like the result of bad data.
+
+        :param owned: how many objects we own of each kind.
+        """
+        kinds = collections.Counter(kind for kind, _ in due)
+        return (len(due) > max(BULK_MIN, owned.total() / 2) or
+                kinds['addresses'] > 0 or
+                any(count == owned[kind] for kind, count in kinds.items()))
+
+    def _refuse_bulk(self, due, owned, hold_time, report):
+        """Whether these deletes are not to be believed yet.
+
+        The one that became unwanted last decides. Otherwise bad data could
+        benefit from the time that another object has waited, or is stuck.
+        """
+        if not self._is_bulk(due, owned):
+            return False
+        since = max(self.state.missing_since[repr(obj)] for _, obj in due)
+        if report.time - since >= hold_time + BULK_PERSIST:
+            return False
+        report.refused.extend(
+            '%s: not deleted yet, as an address, all objects of a kind or too '
+            'many objects would go (%d of %d); done if still so after %d s'
+            % (_text(obj), len(due), owned.total(), BULK_PERSIST)
+            for _, obj in due)
+        return True
+
+    def _confirm_deleted(self, deleted, actual, report):
+        """Look again and give up the ownership of what is really gone.
+
+        :returns: whether something is gone that can be in the way of an
+                  addition.
+        """
+        failures = {}
+        made_room = False
+        for part in {(kind, _scope(obj)) for kind, obj in deleted}:
+            failures[part] = self._list_again(*part, actual)
+        for kind, obj in deleted:
+            failure = failures[kind, _scope(obj)]
+            if failure:
+                report.errors.append('%s: cannot check that it is deleted: '
+                                     '%s' % (_text(obj), failure))
+            elif actual.has(kind, obj):
+                report.errors.append('%s: still present after delete'
+                                     % _text(obj))
+            else:
+                self._owned(kind).discard(obj)
+                report.deleted.append(_text(obj))
+                made_room |= kind != 'announcements'
+        return made_room
+
+    def _forget_stale_timers(self):
+        owned = {repr(obj) for kind in base.KINDS for obj in self._owned(kind)}
+        for key in set(self.state.missing_since) - owned:
+            del self.state.missing_since[key]
+
+    # Reporting
+
+    def _store(self, report, partial):
+        if partial is None:
+            self.state.report = {**report.to_dict(), 'partial': {}}
+        else:
+            self.state.report = {
+                **self.state.report,
+                'partial': {**self.state.report.get('partial', {}),
+                            partial: report.to_dict()}}
+
+    def _finish(self, report, partial):
+        """Sort, save and log the report.
+
+        :param partial: names the kinds of a partial run, None for a full run.
+        """
+        for name in _LOGGED:
+            getattr(report, name).sort()
+        self._store(report, partial)
+        try:
+            # needs_save() also knows of what an earlier run could not save.
+            if partial is None or self._wrote or self.state.needs_save():
+                self.state.save()
+        except Exception as e:
+            # Whatever it is, what was done must still be reported.
+            report.errors.append('cannot save the state file: %s' % e)
+            report.errors.sort()
+            self._store(report, partial)
+        else:
+            self.state.load_error = None
+        logged = self._logged.setdefault(partial, {})
+        for name, level in _LOGGED.items():
+            entries = getattr(report, name)
+            for entry in entries:
+                if entry not in logged.get(name, ()):
+                    LOG.log(level, '%s: %s', name.replace('_', ' '), entry)
+            logged[name] = entries

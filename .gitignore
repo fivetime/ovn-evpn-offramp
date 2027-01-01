@@ -1,4 +1,4 @@
-# Modified for ovn-evpn-edge.
+# Modified for ovn-evpn-offramp.
 # Add patterns in here to exclude files created by tools integrated with this
 # repository, such as test frameworks from the project's recommended workflow,
 # and package builds.

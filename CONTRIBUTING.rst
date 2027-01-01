@@ -1,6 +1,6 @@
 The source repository of this project is:
 
-   https://github.com/fivetime/ovn-evpn-edge
+   https://github.com/fivetime/ovn-evpn-offramp
 
 Contributions are made with pull requests on GitHub, and bugs are reported as
 issues there. Run ``tox -e py3,pep8`` before submitting a change; the README

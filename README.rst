@@ -1,15 +1,15 @@
 =============
-ovn-evpn-edge
+ovn-evpn-offramp
 =============
 
-ovn-evpn-edge is a small agent for the egress gateway of an OVN deployment. It
+ovn-evpn-offramp is a small agent for the egress gateway of an OVN deployment. It
 subscribes to the OVN Northbound database and keeps the gateway addresses of
 the address pools, the routes to the tenant IPv6 networks and the BGP
 ``network`` statements of FRR up to date. It never writes to the database, and
 it only removes what it added itself. It is derived from ovn-bgp-agent.
 
 The agent reads an INI file given with ``--config-file``; every option is
-described in the sample ``etc/ovn-evpn-edge.conf.sample``. It starts in
+described in the sample ``etc/ovn-evpn-offramp.conf.sample``. It starts in
 ``observe`` mode, which only reports the changes it would make, until ``mode``
 is set to ``enforce``.
 
@@ -20,7 +20,7 @@ environment before entering it::
 
     tox -e functional --notest
     unshare -n .tox/functional/bin/python -m unittest discover \
-        -s ovn_evpn_edge/tests/functional -t .
+        -s ovn_evpn_offramp/tests/functional -t .
 
 The tests of the database client need ``ovsdb-server`` and the schema of the
 OVN Northbound database, whose path can be given in ``OVN_NB_SCHEMA``; they are
@@ -32,37 +32,37 @@ Deployment
 Install the agent into a virtual environment of its own, from a checkout of
 this repository::
 
-    python3 -m venv /opt/ovn-evpn-edge
-    /opt/ovn-evpn-edge/bin/pip install .
+    python3 -m venv /opt/ovn-evpn-offramp
+    /opt/ovn-evpn-offramp/bin/pip install .
 
-Copy ``etc/ovn-evpn-edge.conf.sample`` to
-``/etc/ovn-evpn-edge/ovn-evpn-edge.conf`` and replace the example values. Keep
+Copy ``etc/ovn-evpn-offramp.conf.sample`` to
+``/etc/ovn-evpn-offramp/ovn-evpn-offramp.conf`` and replace the example values. Keep
 ``mode = observe`` for now. ``bgp_as`` in the ``[frr]`` section is the AS
 number of the BGP router in the FRR configuration. The agent runs as root
 without the right to override file permissions, so root must own the files it
 reads, such as the private key.
 
-The ``[edge]`` options ``address_backend``, ``route_backend`` and
+The ``[offramp]`` options ``address_backend``, ``route_backend`` and
 ``announcement_backend`` choose what configures the addresses, the routes and
 the BGP announcements. The defaults, ``kernel``, ``kernel`` and ``frr``, are
 the only choices at present. Changing one needs a restart.
 ``announcement_reconcile_interval`` sets how often the announcements are
 checked.
 
-Optionally, copy ``etc/iproute2/rt_protos.d/ovn-evpn-edge.conf`` to
+Optionally, copy ``etc/iproute2/rt_protos.d/ovn-evpn-offramp.conf`` to
 ``/etc/iproute2/rt_protos.d``. ``ip route`` then shows the protocol number of
-the routes of the agent, 201, as ``ovn-evpn-edge``.
+the routes of the agent, 201, as ``ovn-evpn-offramp``.
 
-Copy ``etc/systemd/ovn-evpn-edge.service`` to ``/etc/systemd/system``, then
+Copy ``etc/systemd/ovn-evpn-offramp.service`` to ``/etc/systemd/system``, then
 start the agent, now and at every boot::
 
     systemctl daemon-reload
-    systemctl enable --now ovn-evpn-edge
+    systemctl enable --now ovn-evpn-offramp
 
 See what the agent found and what it would do or has done with::
 
-    /opt/ovn-evpn-edge/bin/ovn-evpn-edge \
-        --config-file /etc/ovn-evpn-edge/ovn-evpn-edge.conf status
+    /opt/ovn-evpn-offramp/bin/ovn-evpn-offramp \
+        --config-file /etc/ovn-evpn-offramp/ovn-evpn-offramp.conf status
 
 It shows the last full run. Later runs that only looked at some kinds of
 objects, such as the frequent check of the announcements in FRR, follow as
@@ -71,7 +71,7 @@ one before is not recorded again, so the time shown may be that of an earlier
 run.
 
 If that is right, set ``mode = enforce``. Changes to the configuration are
-applied with ``systemctl reload ovn-evpn-edge``; if the file is not valid, the
+applied with ``systemctl reload ovn-evpn-offramp``; if the file is not valid, the
 previous configuration stays in effect and an error is logged. Options that
 the sample marks as such need a restart instead.
 

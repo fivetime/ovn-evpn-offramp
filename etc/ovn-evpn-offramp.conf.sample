@@ -1,0 +1,106 @@
+# Sample configuration of ovn-evpn-offramp. All addresses, AS numbers and names
+# are examples from the ranges reserved for documentation: replace them.
+#
+# Apply changes with "systemctl reload ovn-evpn-offramp". If anything in the file
+# is wrong, all options keep their previous values and an error is logged.
+# Options marked "needs a restart" are not changed by a reload. Neither a
+# reload nor a restart removes anything from the kernel or FRR by itself.
+#
+# Comments must be on lines of their own.
+
+[DEFAULT]
+
+# "observe", the default, makes no changes: it only computes and reports what
+# it would do. "enforce" applies the changes. Look at the output of
+# "ovn-evpn-offramp status" before switching to "enforce".
+mode = observe
+
+# Seconds between two full reconciliations. Changes in the OVN NB database
+# cause one within about a second in any case.
+reconcile_interval = 60
+
+# Seconds between two checks of the BGP announcements. FRR forgets what the
+# agent added when it is restarted.
+announcement_reconcile_interval = 15
+
+# Seconds an object of the agent must stay unwanted before it is removed.
+removal_hold_time = 30
+
+# File recording what the agent has added; only that is ever removed. Without
+# it nothing is. Needs a restart.
+state_file = /var/lib/ovn-evpn-offramp/state.json
+
+
+[frr]
+# All options of this section need a restart.
+
+# AS number of the BGP router in the FRR configuration. Required if the frr
+# backend is used.
+bgp_as = 64500
+
+
+[ovn]
+# All options of this section need a restart.
+
+# OVN Northbound database: ssl:IP:PORT, tcp:IP:PORT or unix:FILE, several
+# separated by commas. Remotes must be IP addresses, the OVS library does not
+# resolve names. Use a read-only relay: the agent never writes to the
+# database. Required.
+ovn_nb_connection = ssl:192.0.2.10:6641
+
+# The next three are required if one of the remotes is an ssl one, and not
+# used otherwise.
+
+# Private key (PEM) of the client certificate, for ssl.
+ovn_nb_private_key = /etc/ovn-evpn-offramp/client.key
+
+# Client certificate (PEM), for ssl.
+ovn_nb_certificate = /etc/ovn-evpn-offramp/client.crt
+
+# CA certificate (PEM) that signed the certificate of the server, for ssl.
+ovn_nb_ca_cert = /etc/ovn-evpn-offramp/ca.crt
+
+
+[offramp]
+# Which backend configures what. Available are "kernel", for addresses and
+# routes, and "frr", for announcements. The options of a backend are in the
+# section of its name.
+
+# Backend of the gateway addresses. Needs a restart.
+address_backend = kernel
+
+# Backend of the routes to the tenant networks. Needs a restart.
+route_backend = kernel
+
+# Backend of the BGP announcements. Needs a restart.
+announcement_backend = frr
+
+# The agent only touches the devices named in external_network_devices and
+# static_gateway_addresses; at least one of the two must be set. Lists are
+# separated by commas.
+
+# <network>:<device>: an external network, by the name of its Logical_Switch
+# in the OVN NB database, and the device of the gateway that is attached to it.
+external_network_devices = neutron-00000000-0000-0000-0000-000000000000:br-ext
+
+# Public (global unicast) IPv6 ranges that you hand out to tenants. A tenant
+# subnet gets a route on the gateway only if it lies inside one of them.
+# Tenants choose their subnets themselves, so list only what is yours to give
+# out. IPv4 and unique local (ULA) ranges are rejected: such subnets are
+# never routed, so tenants may overlap them freely. Empty means that no
+# tenant route is added.
+public_ipv6_prefixes = 2001:db8:2::/48
+
+# Networks that the address pools must belong to. Empty means that the
+# external networks in the OVN NB database are trusted.
+allowed_pool_prefixes = 198.51.100.0/24, 203.0.113.0/24, 2001:db8:1::/48
+
+# <gateway address>/<prefix length>:<device>, for address pools that no router
+# has an address in, for example those only used for floating IPs. The OVN NB
+# database does not show them.
+static_gateway_addresses = 203.0.113.1/24:br-ext
+
+# Networks never to be touched. This must list the management and underlay
+# ranges of the gateway itself: any address, route or BGP announcement
+# that overlaps them is rejected.
+protected_prefixes = 192.0.2.0/24, 2001:db8:ffff::/48

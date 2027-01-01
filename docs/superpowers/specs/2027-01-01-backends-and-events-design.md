@@ -6,7 +6,7 @@
 
 ## 1. 目的
 
-ovn-evpn-edge 要分三个版本支持三种网关实现:
+ovn-evpn-offramp 要分三个版本支持三种网关实现:
 
 | 版本 | 网关地址放在哪 | 租户 IPv6 路由放在哪 | 地址池由谁宣告 |
 |---|---|---|---|
@@ -78,7 +78,7 @@ ovn-evpn-edge 要分三个版本支持三种网关实现:
 
 ### 4.2 接口
 
-位置:`ovn_evpn_edge/backends/base.py`。
+位置:`ovn_evpn_offramp/backends/base.py`。
 
 ```python
 class Backend:
@@ -165,7 +165,7 @@ class Capabilities:
 ### 4.5 由配置决定哪类对象归哪个后端
 
 ```ini
-[edge]
+[offramp]
 address_backend = kernel
 route_backend = kernel
 announcement_backend = frr
@@ -174,7 +174,7 @@ announcement_backend = frr
 - 三项都有默认值,就是上面这组。
 - 启动时校验:名字必须已登记,该后端的 `kinds` 包含这一类,并且它的 `scoped` 符合 §4.3 的规定;否则报错退出(退出码 2,与现有配置错误一致)。
 - 同名后端只创建一个实例,负责多类。
-- 登记表是 `ovn_evpn_edge/backends/__init__.py` 里的一个字典(名字 → 后端类),实例由该类的 `from_conf` 创建,不用插件机制。
+- 登记表是 `ovn_evpn_offramp/backends/__init__.py` 里的一个字典(名字 → 后端类),实例由该类的 `from_conf` 创建,不用插件机制。
 - 这三项不可在运行中重读;改后端要重启(重启本身不改动目标)。
 - 后端自己的选项放在以后端命名的配置组里,由该后端的 `check_config` 校验,只有被选用的后端才校验。`bgp_as` 现在在 `[DEFAULT]` 里并且总是必填,改为放进 `[frr]`,只在选用 `frr` 后端时必填。
 
@@ -217,7 +217,7 @@ class Target:
 
 ### 6.2 待办表
 
-位置:`ovn_evpn_edge/events.py`。
+位置:`ovn_evpn_offramp/events.py`。
 
 事件不进无界队列,而是并入一张待办表:
 
@@ -329,7 +329,7 @@ agent 只对接 Bird,不直接碰 VPP:
 
 1. api 协议的真实下一跳属性还是预留,现在只能注入黑洞路由。租户路由用不了。
 2. agent 断开超过宽限时间(默认 30 秒)后,Bird 撤回它注入的全部路由。这违反契约第 4 条,需要给 Bird 加"永不撤回"的选项。
-3. api 是单写者模型:重连后要全量重发再发结束标记,没重发的被清掉。所以 ovn-evpn-edge 必须用自己独立的 api 实例,不与别的程序共用;重连后的重放由后端内部完成(契约第 4 条)。
+3. api 是单写者模型:重连后要全量重发再发结束标记,没重发的被清掉。所以 ovn-evpn-offramp 必须用自己独立的 api 实例,不与别的程序共用;重连后的重放由后端内部完成(契约第 4 条)。
 
 对接口的影响:一个后端负责全部三类(§4.5 已支持);`add` 要等确认(契约第 2 条);地址这一类如果一时做不了增量,第二版可以先不把 `addresses` 放进 `kinds`,地址继续静态配置。
 
