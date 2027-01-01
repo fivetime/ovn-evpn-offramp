@@ -97,6 +97,10 @@ class Backend:
     def replace(self, kind, obj):
         """Replace an object in place, for the kinds that support it.
 
+        :returns: a bool with the same meaning as that of ``add``: True if
+                  this call put the object there, False if it already existed
+                  exactly like this. The agent records the object as its own
+                  only if it is True.
         :raises Conflict: if the object to replace is somebody else's.
         """
         raise NotImplementedError

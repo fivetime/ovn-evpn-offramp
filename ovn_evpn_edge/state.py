@@ -67,8 +67,9 @@ class State:
 
     ``missing_since`` maps the ``repr`` of an object to the wall clock time
     it was first seen to be unwanted. ``guard_checked`` is the time of the
-    last run that evaluated the delete guards. ``report`` is the last report
-    of the reconciler and has to be JSON serialisable. ``load_error`` says why
+    last run that evaluated the delete guards. ``report`` is the report of the
+    last full run of the reconciler, with those of later partial runs under
+    ``partial``, and has to be JSON serialisable. ``load_error`` says why
     :meth:`load` could not use an existing file.
     """
 

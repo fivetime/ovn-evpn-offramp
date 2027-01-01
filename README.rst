@@ -57,6 +57,10 @@ See what the agent found and what it would do or has done with::
     /opt/ovn-evpn-edge/bin/ovn-evpn-edge \
         --config-file /etc/ovn-evpn-edge/ovn-evpn-edge.conf status
 
+It shows the last full run. Later runs that only looked at some kinds of
+objects, such as the frequent check of the announcements in FRR, follow as
+``partial run for ...``.
+
 If that is right, set ``mode = enforce``. Changes to the configuration are
 applied with ``systemctl reload ovn-evpn-edge``; if the file is not valid, the
 previous configuration stays in effect and an error is logged. Options that

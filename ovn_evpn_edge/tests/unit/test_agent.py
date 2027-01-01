@@ -222,7 +222,7 @@ class TestReconcileOnce(AgentTestCase):
         self.assertIn(model.Address('br-static', '192.0.2.1/24'),
                       self.k.all_addresses)
 
-    def test_frr_only_leaves_the_kernel_alone(self):
+    def test_announcements_only_leaves_the_kernel_alone(self):
         a = self._converged()
         self.k.wipe()
         self.f.all_networks.clear()
@@ -230,7 +230,7 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual([], self.k.writes)
         self.assertEqual(D.announcements, self.f.all_networks)
 
-    def test_frr_only_uses_the_nb_data_of_the_last_full_run(self):
+    def test_announcements_only_uses_the_nb_data_of_the_last_full_run(self):
         # A new pool: its address must come before its announcement.
         a = self._converged()
         first, *others = self.nb.snap.routers
@@ -249,13 +249,13 @@ class TestReconcileOnce(AgentTestCase):
         self.assertEqual(['add_address'], [n for n, _ in self.k.writes])
         self.assertEqual([('add_network', '192.0.2.0/24')], self.f.writes)
 
-    def test_frr_only_before_the_first_full_run_knows_nothing(self):
+    def test_announcements_only_before_the_first_full_run_knows_nothing(self):
         report = self._agent().reconcile_once(kinds=ANNOUNCEMENTS)
         self.assertIsNone(report.desired)
         self.assertFalse(report.nb_synced)
         self.assertEqual([], self._writes())
 
-    def test_frr_only_after_nb_is_back_does_not_trust_old_data(self):
+    def test_announcements_only_after_nb_is_back_does_not_trust_old_data(self):
         a = self._converged()
         self.nb.synced_value = False
         a.reconcile_once()
@@ -266,7 +266,7 @@ class TestReconcileOnce(AgentTestCase):
         self.nb.synced_value = False
         self.assertFalse(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
 
-    def test_frr_only_after_a_quick_reconnect_does_not_trust_old_data(self):
+    def test_announcements_only_after_a_reconnect_distrusts_old_data(self):
         a = self._converged()
         self.assertTrue(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
         # Lost and back before any run has noticed.
@@ -276,7 +276,7 @@ class TestReconcileOnce(AgentTestCase):
         self.assertTrue(a.reconcile_once().nb_synced)
         self.assertTrue(a.reconcile_once(kinds=ANNOUNCEMENTS).nb_synced)
 
-    def test_frr_only_after_a_failed_full_run_is_not_synced(self):
+    def test_announcements_only_after_a_failed_full_run_is_not_synced(self):
         a = self._converged()
         with mock.patch.object(a.reconciler, 'run',
                                side_effect=RuntimeError('boom')):

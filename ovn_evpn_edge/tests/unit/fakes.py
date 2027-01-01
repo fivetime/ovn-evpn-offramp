@@ -27,7 +27,9 @@ class FakeKernel(base.Backend):
 
     ``owned_proto`` holds the routes that carry the protocol number of the
     agent. ``fail_devices`` do not exist; the methods named in
-    ``fail_writes`` raise a plain KernelError. The objects in ``appearing``
+    ``fail_writes`` raise a plain KernelError; a (method, object) pair there
+    only does so for that object. ``capabilities`` replaces those of the real
+    one. The objects in ``appearing``
     are added by somebody else just before the agent adds them.
     """
 
@@ -39,7 +41,9 @@ class FakeKernel(base.Backend):
     replace = kernel.Kernel.replace
     remove = kernel.Kernel.remove
 
-    def __init__(self, addresses=(), routes=()):
+    def __init__(self, addresses=(), routes=(), capabilities=None):
+        if capabilities is not None:
+            self.capabilities = capabilities
         self.all_addresses = set(addresses)
         self.all_routes = set(routes)
         self.owned_proto = set()
@@ -61,7 +65,7 @@ class FakeKernel(base.Backend):
     def _write(self, method, obj):
         self.writes.append((method, obj))
         self._look_up(obj.device)
-        if method in self.fail_writes:
+        if self.fail_writes & {method, (method, obj)}:
             raise kernel.KernelError('%s: %s refused' % (obj.device, method))
 
     def _routes_to(self, dst):

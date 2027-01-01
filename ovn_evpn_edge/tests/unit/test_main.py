@@ -266,14 +266,14 @@ class TestStatus(MainTestCase):
         with open(self.state_file) as f:
             self.assertEqual('{"version": 1', f.read())
 
-    def test_status_shows_frr_check(self):
+    def test_status_shows_partial_runs(self):
         a = self._converged()
-        self.assertNotIn('frr_check', self._main('status')[1])
+        self.assertNotIn('partial run', self._main('status')[1])
         self.t += 15
         self.f.down = True
         a.reconcile_once(kinds=test_agent.ANNOUNCEMENTS)
         _, out, _ = self._main('status')
-        check = out[out.index('frr_check:'):]
+        check = out[out.index('partial run for announcements:'):]
         self.assertIn(datetime.datetime.fromtimestamp(
             self.t).astimezone().isoformat(timespec='seconds'), check)
         self.assertIn('frr is down', check)
@@ -284,11 +284,19 @@ class TestStatus(MainTestCase):
         self.f.all_networks.discard(lost)
         a.reconcile_once(kinds=test_agent.ANNOUNCEMENTS)
         _, out, _ = self._main('status')
-        check = out[out.index('frr_check:'):]
+        check = out[out.index('partial run for announcements:'):]
         self.assertRegex(check, r'(?m)^  added: 1\n +- %s$' % re.escape(lost))
         self.assertIn('  mode: enforce\n  nb_synced: true\n', check)
         for name in LISTS:
             self.assertIn('  %s: ' % name, check)
+
+        a.reconcile_once(kinds={'addresses', 'routes'})
+        _, out, _ = self._main('status')
+        self.assertLess(out.index('owned: '),
+                        out.index('\npartial run for addresses, routes: '))
+        self.assertIn('\npartial run for announcements: ', out)
+        a.reconcile_once()
+        self.assertNotIn('partial run', self._main('status')[1])
 
     def test_format_status_shows_conflicts_errors_and_pending(self):
         report = {'time': 1000, 'enforce': False, 'nb_synced': False,
@@ -304,20 +312,21 @@ class TestStatus(MainTestCase):
                              % (name, name, name))
 
     def test_format_status_without_a_report(self):
-        self.assertIn('no report', main.format_status({}, 0))
+        for report in ({}, {'partial': {}}, {'partial': {'routes': {}}}):
+            self.assertIn('no report', main.format_status(report, 0))
 
     def test_format_status_with_missing_fields(self):
         # Written by another version of the agent.
         text = main.format_status(
             {'time': 1000, 'errors': ['boom'],
-             'frr_check': {'added': ['a prefix']}}, 1042)
+             'partial': {'announcements': {'added': ['a prefix']}}}, 1042)
         self.assertIn('(42 s ago)', text)
         self.assertIn('mode: unknown', text)
         self.assertIn('nb_synced: unknown', text)
         self.assertIn('added: 0', text)
         self.assertIn('contested: 0', text)
         self.assertIn('- boom', text)
-        self.assertIn('frr_check: unknown', text)
+        self.assertIn('partial run for announcements: unknown', text)
         self.assertIn('- a prefix', text)
         self.assertIn('mode: observe',
                       main.format_status({'enforce': False}, 0))

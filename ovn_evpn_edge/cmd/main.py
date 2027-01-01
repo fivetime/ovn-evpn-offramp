@@ -115,7 +115,7 @@ def _format_objects(name, objects):
 
 
 def _format_run(report):
-    """Format what full and FRR-only runs have in common.
+    """Format what full and partial runs have in common.
 
     Fields may be missing, if another version of the agent wrote the report.
     """
@@ -135,8 +135,7 @@ def format_status(report, now, owned=None):
     :param owned: what the agent has added, as lists of strings under
                   'addresses', 'routes' and 'announcements'.
     """
-    check = report.get('frr_check')
-    if set(report) - {'frr_check'}:
+    if set(report) - {'partial'}:
         lines = ['time: %s' % _format_time(report.get('time'), now),
                  *_format_run(report)]
         if report.get('desired') is None:
@@ -148,10 +147,11 @@ def format_status(report, now, owned=None):
         lines = ['no report of a full reconciliation yet']
     if owned is not None:
         lines += _format_objects('owned', owned)
-    if check:
-        # A later run that only looked at the announcements in FRR.
-        lines.append('frr_check: %s' % _format_time(check.get('time'), now))
-        lines += ['  ' + line for line in _format_run(check)]
+    # Later runs that only looked at some kinds of objects.
+    for kinds, run in sorted((report.get('partial') or {}).items()):
+        lines.append('partial run for %s: %s' % (
+            kinds.replace('+', ', '), _format_time(run.get('time'), now)))
+        lines += ['  ' + line for line in _format_run(run)]
     return '\n'.join(lines)
 
 
