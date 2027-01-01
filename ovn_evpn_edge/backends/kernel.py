@@ -17,6 +17,7 @@ import ipaddress
 import logging
 import socket
 import threading
+import time
 
 import pyroute2
 from pyroute2.netlink.exceptions import NetlinkDecodeError
@@ -49,8 +50,18 @@ _ROUTES = frozenset({'routes'})
 _ADDRESSES_AND_ROUTES = frozenset({'addresses', 'routes'})
 # Seconds after which the watcher looks whether it has to end.
 _POLL_INTERVAL = 0.5
-# Seconds to wait before subscribing again after an error.
+# Seconds to wait before subscribing again after an error. It doubles with
+# every error, up to the maximum, until a subscription has lasted for
+# _STABLE_AFTER seconds.
 _RETRY_INTERVAL = 1.0
+_RETRY_MAX = 60.0
+_STABLE_AFTER = 60.0
+# Seconds to wait for the thread to end.
+_STOP_TIMEOUT = 2
+# Bytes, and the socket option that sets them beyond the limit of the system;
+# the socket module does not have it.
+_RECEIVE_BUFFER = 64 * 1024 * 1024
+_SO_RCVBUFFORCE = 33
 
 
 class KernelError(base.BackendError):
@@ -252,14 +263,23 @@ class _Watcher:
     routes itself. See Backend.watch() for the parameters.
     """
 
-    def __init__(self, notify, devices):
+    def __init__(self, notify, devices, clock=time.monotonic, wait=None):
         self._notify = notify
         self._devices = devices
+        self._clock = clock
         # The device names by index: only messages about a link have the name,
         # and that of a renamed device has the new one.
         self._names = {}
+        # Which of the two functions have failed when last called.
+        self._failing = set()
+        # Whether there was an error since a subscription was last stable, and
+        # how long to wait after the next one.
+        self._disturbed = False
+        self._delay = _RETRY_INTERVAL
         self._tried = threading.Event()
         self._stopping = threading.Event()
+        # stop() ends this wait.
+        self._wait = self._stopping.wait if wait is None else wait
         self._thread = threading.Thread(target=self._run, name='kernel-watch',
                                         daemon=True)
 
@@ -274,13 +294,17 @@ class _Watcher:
     def stop(self):
         """End the thread."""
         self._stopping.set()
-        self._thread.join(2)
+        self._thread.join(_STOP_TIMEOUT)
+        if self._thread.is_alive():
+            LOG.warning('the thread that watches the kernel has not ended '
+                        'after %s seconds', _STOP_TIMEOUT)
 
     def _run(self):
         lost = False
         while not self._stopping.is_set():
             try:
                 with pyroute2.IPRSocket() as sock:
+                    self._enlarge_buffer(sock)
                     sock.bind(_WATCH_GROUPS)
                     sock.socket.settimeout(_POLL_INTERVAL)
                     # After bind(), so that no later name is missed.
@@ -291,51 +315,89 @@ class _Watcher:
                         self._send(_ADDRESSES_AND_ROUTES)
                     self._receive(sock)
             except Exception as e:
-                if not lost:
-                    LOG.warning('changes in the kernel are not noticed at the '
-                                'moment, subscribing again: %s: %s',
-                                type(e).__name__, e)
                 lost = True
                 self._tried.set()
-                self._stopping.wait(_RETRY_INTERVAL)
+                self._back_off(e)
+
+    @staticmethod
+    def _enlarge_buffer(sock):
+        """Make an overflow less likely, if that is allowed."""
+        try:
+            sock.socket.setsockopt(socket.SOL_SOCKET, _SO_RCVBUFFORCE,
+                                   _RECEIVE_BUFFER)
+        except OSError as e:
+            LOG.debug('cannot enlarge the netlink receive buffer: %s', e)
+
+    def _back_off(self, error):
+        """Wait before subscribing again, longer after every error.
+
+        Each new subscription makes the agent list everything, which may take
+        so long that the next one overflows as well.
+        """
+        if not self._disturbed:
+            self._disturbed = True
+            LOG.warning('some changes in the kernel are not noticed at the '
+                        'moment, subscribing again: %s: %s',
+                        type(error).__name__, error)
+        delay = self._delay
+        self._delay = min(2 * delay, _RETRY_MAX)
+        self._wait(delay)
 
     def _receive(self, sock):
-        """Handle messages until told to stop; errors of the socket raise."""
+        """Handle messages until told to stop; errors raise."""
+        since = self._clock()
         while not self._stopping.is_set():
+            if self._disturbed and self._clock() - since >= _STABLE_AFTER:
+                self._disturbed = False
+                self._delay = _RETRY_INTERVAL
+                LOG.info('changes in the kernel are noticed again')
             try:
                 messages = sock.get()
             except TimeoutError:
                 continue
             for message in messages:
-                try:
-                    kinds = self._affected(message)
-                except Exception:
-                    LOG.exception('cannot tell what has changed in the kernel')
-                    continue
+                kinds = self._affected(message)
                 if kinds:
                     self._send(kinds)
 
-    def _send(self, kinds):
+    def _call(self, name, function, *args):
+        """Call a function of the agent; log the first of its failures.
+
+        :returns: its result, None if it has failed.
+        """
         try:
-            self._notify(kinds)
+            result = function(*args)
         except Exception:
-            LOG.exception('cannot report a change in the kernel')
+            if name not in self._failing:
+                self._failing.add(name)
+                LOG.exception('cannot handle changes in the kernel, %s has '
+                              'failed', name)
+            return None
+        self._failing.discard(name)
+        return result
+
+    def _send(self, kinds):
+        self._call('notify', self._notify, kinds)
+
+    def _configured(self):
+        """Return the names of the configured devices, none on failure."""
+        return self._call('devices', lambda: frozenset(self._devices())) or ()
 
     def _affected(self, message):
         """Return the kinds that may need a repair after this change."""
         message_type = message['header']['type']
         if message_type in _LINK_MESSAGES:
             names = self._update_names(message, message_type)
-            if not names.isdisjoint(self._devices()):
+            if not names.isdisjoint(self._configured()):
                 return _ADDRESSES_AND_ROUTES
         elif message_type in _ADDRESS_MESSAGES:
-            if self._names.get(message['index']) in self._devices():
+            if self._names.get(message['index']) in self._configured():
                 return _ADDRESSES_AND_ROUTES
         elif message_type in _ROUTE_MESSAGES and _in_main_table(message):
             if message['proto'] == ROUTE_PROTO:
                 return _ROUTES
             names = {self._names.get(oif) for oif, _ in _next_hops(message)}
-            if not names.isdisjoint(self._devices()):
+            if not names.isdisjoint(self._configured()):
                 return _ROUTES
         return None
 

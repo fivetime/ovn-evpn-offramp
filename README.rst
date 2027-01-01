@@ -83,7 +83,11 @@ Operations
 What the agent adds is not in the configuration files of the system, so other
 tools can remove it. The agent puts it back, but not at once. The kernel tells
 it about changes to the configured devices, which are repaired within about two
-seconds. FRR does not, so the agent checks it periodically:
+seconds. It takes longer if the main routing table is large, as the agent has
+to list all of it. While very many routes change, the kernel may drop messages;
+the agent then waits up to a minute before it listens again, and the periodic
+runs repair what it has missed. FRR does not report changes, so the agent
+checks it periodically:
 
 * ``systemctl reload frr`` and a restart of FRR remove the ``network``
   statements of the agent. They are missing until the next check of FRR, up to

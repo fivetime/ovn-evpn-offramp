@@ -61,6 +61,10 @@ class Notifications:
             self._changed.wait_for(lambda: self._kinds, timeout)
             return set(self._kinds)
 
+    def all(self):
+        with self._changed:
+            return list(self._kinds)
+
     def settle(self):
         """Forget everything once nothing has come for a while."""
         while True:
@@ -296,6 +300,7 @@ class TestThread(WatchTestCase):
         before = len(os.listdir('/proc/self/fd'))
         with (mock.patch.object(pyroute2, 'IPRSocket', subscribe),
               mock.patch.object(kernel, '_RETRY_INTERVAL', 0.001),
+              mock.patch.object(kernel, '_RETRY_MAX', 0.001),
               self.assertLogs('ovn_evpn_edge.backends.kernel')):
             self.addCleanup(self.kernel.close)
             self.kernel.watch(self.notify, lambda: self.devices)
@@ -303,6 +308,39 @@ class TestThread(WatchTestCase):
             self.kernel.close()
         self.assertGreater(len(opened), 20)
         self.assertLessEqual(len(os.listdir('/proc/self/fd')), before)
+
+    def _add_many_routes(self):
+        """Let somebody add 50,000 routes on the other device."""
+        ip('addr', 'add', '203.0.113.1/24', 'dev', OTHER)
+        self.sent.settle()
+        subprocess.run(
+            ('ip', '-batch', '-'), check=True, text=True,
+            input=''.join('route add 10.0.%d.%d/32 via 203.0.113.2 '
+                          'proto bgp\n' % (i >> 8, i & 255)
+                          for i in range(50000)))
+
+    def test_overflow_causes_one_notification(self):
+        # Long enough for all routes to be added before the next subscription.
+        with (mock.patch.object(kernel, '_RETRY_INTERVAL', 4),
+              mock.patch.object(kernel, '_RECEIVE_BUFFER', 65536),
+              self.assertLogs('ovn_evpn_edge.backends.kernel',
+                              'INFO') as logs):
+            self._watch()
+            self._add_many_routes()
+            self.assertEqual([], self.sent.all())
+            self.sent.wait(10)
+            time.sleep(1)
+        self.assertEqual([BOTH], self.sent.all())
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn('No buffer space', logs.output[0])
+
+    def test_large_buffer_avoids_an_overflow(self):
+        self._watch()
+        with self.assertNoLogs('ovn_evpn_edge.backends.kernel', 'INFO'):
+            self._add_many_routes()
+            # Comes after all the routes.
+            ip('link', 'set', DEVICE, 'mtu', '1400')
+            self.assertEqual({BOTH}, self.sent.wait(60))
 
     def test_reads_and_writes_go_on_beside_it(self):
         self._watch()
