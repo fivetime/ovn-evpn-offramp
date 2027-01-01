@@ -337,6 +337,12 @@ class Reconciler:
         self._report_unconfigured(wanted, devices, report)
 
         deletable = _deletable(kinds)
+        if enforce and deletable and desired is not None and nb_synced:
+            # Also if the run ends before it evaluates the guards: the next
+            # one must not count the time before now.
+            for kind in base.KINDS:
+                for obj in wanted[kind]:
+                    self.state.missing_since.pop(repr(obj), None)
         failed_swaps = {}
         gateways = self._pool_gateways(desired)
         failed = self._add_missing(wanted, actual, enforce, gateways,
@@ -373,7 +379,8 @@ class Reconciler:
         report.errors.extend(failed.errors)
         if enforce and deletable:
             self._forget_stale_timers()
-        if desired is not None:
+        # Not if the announcements may just not have been added yet.
+        if desired is not None and self._end_reason is None:
             self._report_unannounced(desired, actual, report)
         if self._end_reason:
             report.incomplete = self._end_reason

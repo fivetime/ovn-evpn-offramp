@@ -1553,6 +1553,42 @@ class TestReconciler(unittest.TestCase):
                 # It has not seen enough to evaluate the guards.
                 self.assertEqual(0, self.st.guard_checked)
 
+    def test_stopped_run_starts_the_hold_of_what_is_wanted_over(self):
+        for kinds in (None, ANNOUNCEMENTS):
+            with self.subTest(kinds=kinds):
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                self._run(without(D, R1), at=100)
+                self._run(D, at=125, kinds=kinds, should_stop=lambda: True)
+                self.assertEqual({}, state.State.load(
+                    self.path).missing_since)
+                self._restart()
+                report = self._run(without(D, R1), at=131)
+                self.assertEqual([], self._writes() + report.deleted)
+                self._assert_mentions(repr(R1), report.held)
+
+    def test_hold_starts_over_for_what_was_wanted_while_saving_failed(self):
+        self._converge()
+        gone = without(D, A4, N4)
+        self._run_through(gone, 60, 600)
+        with mock.patch.object(self.st, 'save', side_effect=OSError('full')):
+            self._run(gone, at=615)
+            for t in range(630, 751, 15):
+                report = self._run(D, at=t)
+                self.assertIn('only restoring', report.incomplete)
+        report = self._run(gone, at=765)
+        self.assertEqual([], self._writes() + report.deleted)
+        self.assertEqual(2, len(report.held))
+        self._run_through(gone, 780, 1394)
+        self.assertEqual([], self._writes())
+        self.assertEqual(2, len(self._run(gone, at=1395).deleted))
+
+    def test_stopped_run_does_not_miss_announcements(self):
+        for number in (4, 5):
+            report = self._stop_after(number)
+            self.assertEqual('told to stop', report.incomplete)
+            self.assertEqual([], report.problems)
+
     def test_stop_does_not_interrupt_a_swap(self):
         new, desired = self._swap()
         report = self._stop_after(1, desired)
@@ -2064,32 +2100,18 @@ class TestReconciler(unittest.TestCase):
         self._assert_mentions(repr(R1), report.held)
         self.assertEqual([], self._writes())
 
-    def _assert_outage_ages_no_timers(self, *, covered_at_end):
-        """Cover all our announcements, then let FRR fail for a while."""
+    def test_outage_before_announcements_are_unwanted_does_not_count(self):
         self._converge()
-        foreign = {'100.64.0.0/14', '203.0.112.0/23', AGGREGATE}
-        self.f.all_networks |= foreign
-        self.assertEqual([], self._run(at=1).held)
         self.f.down = True
         for t in range(61, 1000, 60):
             self._run(at=t)
             self._run(at=t + 1, kinds=DEVICE_KINDS)
-        if covered_at_end:
-            desired = D
-        else:
-            self.f.all_networks -= foreign
-            desired = without(D, *D.announcements)
-            self._run(desired, at=1000)
+        desired = without(D, *D.announcements)
+        self._run(desired, at=1000)
         self.f.down = False
         report = self._run(desired, at=1001)
-        self.assertEqual(0 if covered_at_end else 3, len(report.held))
+        self.assertEqual(3, len(report.held))
         self.assertEqual([], report.deleted + self._writes())
-
-    def test_outage_does_not_age_timers_of_covered_then_undesired(self):
-        self._assert_outage_ages_no_timers(covered_at_end=False)
-
-    def test_outage_does_not_age_timers_of_covered(self):
-        self._assert_outage_ages_no_timers(covered_at_end=True)
 
     def test_partial_run_logs_an_entry_once(self):
         logging.disable(logging.NOTSET)
