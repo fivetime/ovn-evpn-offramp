@@ -29,6 +29,7 @@ from ovn_evpn_offramp import reconciler
 from ovn_evpn_offramp.tests.unit import fakes
 from ovn_evpn_offramp.tests.unit import nb_fixture
 from ovn_evpn_offramp.tests.unit import test_config
+from ovn_evpn_offramp.tests.unit import test_reconciler
 
 DEVICE = nb_fixture.DEVICE
 D = model.compute_desired(nb_fixture.real_shape(), nb_fixture.settings())
@@ -481,6 +482,25 @@ class TestReload(AgentTestCase):
              a.options.announcement_reconcile_interval, a.options.hold_time,
              a.options.bulk_hold_time, a.options.automatic_removal))
         self._assert_complete()
+
+    def test_reload_checks_the_kinds_to_remove(self):
+        a = self._converged(automatic_removal='routes')
+        before = a.options
+        for kinds in test_reconciler.INVALID_REMOVAL:
+            with self.subTest(kinds=kinds):
+                self._configure(automatic_removal=', '.join(kinds),
+                                removal_hold_time=1)
+                with self.assertLogs('ovn_evpn_offramp.agent',
+                                     'ERROR') as logs:
+                    a.reload()
+                self.assertIn('[DEFAULT] automatic_removal', logs.output[0])
+                self.assertEqual(before, a.options)
+        for kinds in test_reconciler.VALID_REMOVAL:
+            with self.subTest(kinds=kinds):
+                self._configure(automatic_removal=', '.join(kinds))
+                a.reload()
+                self.assertEqual(set(kinds), a.options.automatic_removal)
+        self.assertEqual([], self._writes())
 
     def test_reload_changes_what_is_removed_and_when(self):
         a = self._converged(automatic_removal='')

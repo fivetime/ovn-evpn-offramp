@@ -65,9 +65,11 @@ default_opts = [
                 help='The kinds of objects that the agent removes when they '
                      'are not wanted any more. Those of other kinds are only '
                      'reported, to be removed by hand. Empty means that '
-                     'nothing is ever removed. Replacing a route by another '
-                     'one to the same destination is a change, which this '
-                     'does not prevent.'),
+                     'nothing is ever removed. "addresses" can only be '
+                     'listed together with both others, as a pool must not '
+                     'stay announced without its gateway address. Replacing '
+                     'a route by another one to the same destination is a '
+                     'change, which this does not prevent.'),
     cfg.StrOpt('state_file',
                default='/var/lib/ovn-evpn-offramp/state.json',
                help='File recording the objects added by the agent.'),
@@ -231,6 +233,18 @@ def _parse_static_gateway_addresses(values):
                              'not a host address of its network')
         addresses.append(model.Address(device, iface.compressed))
     return tuple(addresses)
+
+
+def load_automatic_removal(conf):
+    """Return the kinds of objects that may be removed automatically.
+
+    :raises ValueError: naming the option, if they cannot be combined.
+    """
+    kinds = frozenset(conf.automatic_removal)
+    reason = base.removal_error(kinds)
+    if reason:
+        raise ValueError('[DEFAULT] automatic_removal: %s' % reason)
+    return kinds
 
 
 def selected_backends(conf):

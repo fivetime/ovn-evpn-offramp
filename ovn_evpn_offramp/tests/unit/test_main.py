@@ -32,6 +32,7 @@ from ovn_evpn_offramp.tests.unit import fakes
 from ovn_evpn_offramp.tests.unit import nb_fixture
 from ovn_evpn_offramp.tests.unit import test_agent
 from ovn_evpn_offramp.tests.unit import test_config
+from ovn_evpn_offramp.tests.unit import test_reconciler
 
 ETC = os.path.join(os.path.dirname(__file__), '../../../etc')
 SAMPLE = os.path.join(ETC, 'ovn-evpn-offramp.conf.sample')
@@ -88,6 +89,20 @@ class TestRun(MainTestCase):
         self._assert_refused('ovn_nb_connection', ovn_nb_connection='nohost')
         self._assert_refused('static_gateway_addresses',
                              external_network_devices=None)
+
+    def test_automatic_removal_of_addresses_needs_the_other_kinds(self):
+        for kinds in test_reconciler.INVALID_REMOVAL:
+            with self.subTest(kinds=kinds):
+                self._assert_refused(
+                    '[DEFAULT] automatic_removal: addresses can only be '
+                    'listed together with routes and announcements',
+                    automatic_removal=', '.join(kinds))
+        for kinds in test_reconciler.VALID_REMOVAL:
+            with (self.subTest(kinds=kinds),
+                  mock.patch.object(main.agent, 'Agent') as cls):
+                self._configure(automatic_removal=', '.join(kinds))
+                self.assertEqual((0, '', ''), self._main())
+                cls.assert_called_once()
 
     def test_missing_config_file_returns_2(self):
         with mock.patch.object(main.agent, 'Agent') as cls:

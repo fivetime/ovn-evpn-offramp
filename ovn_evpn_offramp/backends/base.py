@@ -62,6 +62,18 @@ class Capabilities:
     notifies: bool = False
 
 
+def removal_error(kinds):
+    """Say why the agent cannot remove just these kinds by itself.
+
+    :returns: the reason, None if there is none.
+    """
+    if 'addresses' in kinds and not set(KINDS).issubset(kinds):
+        return ('addresses can only be listed together with routes and '
+                'announcements: without its gateway address, a pool must not '
+                'stay announced or have routes through it')
+    return None
+
+
 def scope_error(backend, kind):
     """Say why the agent cannot use a backend for a kind it serves.
 

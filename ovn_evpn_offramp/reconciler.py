@@ -23,9 +23,13 @@ the agent is ever deleted, and only if all of these agree:
 * what replaces it, if anything does, is installed.
 
 The operator can exclude kinds from being deleted. What is unwanted of them is
-only reported after the hold time, for a person to remove it, and is no part of
-the deletes that are looked at for being suspicious. This does not apply to
-changes: a route makes way for a wanted one to the same destination as always.
+only reported after the hold time, for a person to remove it. Until it has been
+unwanted for the bulk hold time as well, it still counts when the other deletes
+are checked for being suspicious: an address that goes makes the announcement
+of its pool wait, whoever is to remove the address. After that it does not, or
+it would slow down every later change for as long as it is there.
+Changes are not affected: a route makes way for a wanted one to the same
+destination as always.
 
 A route the agent has added also stays, unchanged, while several routers claim
 its destination: a tenant could otherwise take away the route of another one.
@@ -238,6 +242,7 @@ class Reconciler:
                                   unwanted of the others is reported as
                                   'manual' and stays, except for a route that
                                   another one to its destination replaces.
+                                  Addresses need all other kinds as well.
         :param kinds: the kinds to look at, a set that is not empty; None for
                       all of them. The others are neither added nor deleted.
                       A kind is only deleted if all that are deleted before
@@ -251,12 +256,16 @@ class Reconciler:
                   which is one with kinds=None, and under 'partial' the last
                   one of the later partial runs for each set of kinds, by
                   their sorted names joined with '+'.
-        :raises ValueError: if kinds is empty or has an unknown kind.
+        :raises ValueError: if kinds is empty or has an unknown kind, or if
+                            automatic_removal is not possible.
         """
         full = kinds is None
         kinds = frozenset(base.KINDS if kinds is None else kinds)
         if not kinds or not kinds.issubset(base.KINDS):
             raise ValueError('cannot reconcile the kinds %s' % sorted(kinds))
+        reason = base.removal_error(automatic_removal)
+        if reason:
+            raise ValueError('automatic removal: %s' % reason)
         partial = None if full else '+'.join(sorted(kinds))
         self._wrote = False
         report = Report(time=self._now(), enforce=enforce,
@@ -614,25 +623,24 @@ class Reconciler:
                   addition.
         """
         due = self._due(unwanted, manual, hold_time, report)
-        by_hand = [(kind, obj) for kind, obj in due
-                   if (kind, obj) in manual and kind in deletable]
+        by_hand = [pair for pair in due if pair in manual]
         due = [pair for pair in due if pair not in manual]
         # Objects on unconfigured devices cannot be deleted: leave them out.
         owned = collections.Counter(
             kind for kind in base.KINDS for obj in self._owned(kind)
             if self._configured(obj, devices))
-        # Giving up what somebody has removed deletes nothing, so it does not
-        # depend on the deletes that the bulk guard looks at.
-        for kind, obj in by_hand:
-            if actual.gone(kind, obj):
-                self._forget_gone(kind, obj)
-        self._report_manual([(kind, obj) for kind, obj in by_hand
-                             if not actual.gone(kind, obj)], report)
+        self._report_manual(
+            [(kind, obj) for kind, obj in by_hand
+             if kind in deletable and not actual.gone(kind, obj)], report)
         # What is already gone counts as well: that so much is unwanted is
         # what makes the desired state suspicious.
-        if self._refuse_bulk(due, owned, hold_time, bulk_hold_time, report):
+        if self._refuse_bulk(due, by_hand, owned, hold_time, bulk_hold_time,
+                             report):
             return False
 
+        for kind, obj in by_hand:
+            if kind in deletable and actual.gone(kind, obj):
+                self._forget_gone(kind, obj)
         deleted = []
         for kind, obj in due:
             if kind not in deletable or not actual.listed(kind, obj):
@@ -728,16 +736,25 @@ class Reconciler:
                 kinds['addresses'] > 0 or
                 any(count == owned[kind] for kind, count in kinds.items()))
 
-    def _refuse_bulk(self, due, owned, hold_time, bulk_hold_time, report):
+    def _refuse_bulk(self, due, by_hand, owned, hold_time, bulk_hold_time,
+                     report):
         """Whether these deletes are not to be believed yet.
 
         The one that became unwanted last decides. Otherwise bad data could
         benefit from the time that another object has waited, or is stuck.
+
+        :param by_hand: what would be due as well if the agent were allowed to
+                        delete it. It can make the deletes bulk, but only as
+                        long as a bulk delete would wait for it, and it does
+                        not make them wait longer.
         """
-        if not self._is_bulk(due, owned):
+        since = self.state.missing_since
+        end = report.time - hold_time - bulk_hold_time
+        recent = [(kind, obj) for kind, obj in by_hand
+                  if since[repr(obj)] > end]
+        if not due or not self._is_bulk(due + recent, owned):
             return False
-        since = max(self.state.missing_since[repr(obj)] for _, obj in due)
-        if report.time - since >= hold_time + bulk_hold_time:
+        if max(since[repr(obj)] for _, obj in due) <= end:
             return False
         report.refused.extend(
             '%s: not deleted yet, as an address, all objects of a kind or too '

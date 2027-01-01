@@ -49,6 +49,11 @@ COVERING = '2001:db8:ef28:2a00:2:2::/96'
 ANNOUNCEMENTS = frozenset({'announcements'})
 # What a kernel event is about.
 DEVICE_KINDS = frozenset({'addresses', 'routes'})
+# What automatic_removal can be, the full set last, and what it cannot be.
+VALID_REMOVAL = ((), ('announcements',), ('routes',),
+                 ('routes', 'announcements'), base.KINDS)
+INVALID_REMOVAL = (('addresses',), ('addresses', 'routes'),
+                   ('addresses', 'announcements'))
 # All sets of kinds but the full one.
 SUBSETS = [frozenset(kinds) for size in (1, 2)
            for kinds in itertools.combinations(base.KINDS, size)]
@@ -667,16 +672,16 @@ class TestReconciler(unittest.TestCase):
                       for o in objects)
 
     def test_kind_left_out_is_never_removed(self):
-        for kind in base.KINDS:
-            with self.subTest(kind=kind):
+        for listed in VALID_REMOVAL[:-1]:
+            with self.subTest(listed=listed):
                 self.t = 0
                 self._use(fakes.FakeKernel(), fakes.FakeFrr())
                 self._converge()
-                kept = getattr(D, kind)
-                others = set(base.KINDS) - {kind}
+                kept = {obj for kind in set(base.KINDS) - set(listed)
+                        for obj in getattr(D, kind)}
                 for t in range(0, 86401, 60):
                     report = self._run(NOTHING, at=t,
-                                       automatic_removal=others)
+                                       automatic_removal=listed)
                     self.assertLessEqual(kept, self._owned())
                     if t >= 30:
                         self.assertEqual(self._manual(*kept), report.manual)
@@ -690,6 +695,13 @@ class TestReconciler(unittest.TestCase):
                 self.assertEqual({repr(obj): 0 for obj in kept},
                                  self.st.missing_since)
                 self.assertEqual(8 - len(kept), len(self._writes()))
+
+    def test_addresses_cannot_be_listed_without_what_goes_before(self):
+        for kinds in INVALID_REMOVAL:
+            with self.subTest(kinds=kinds):
+                self.assertRaisesRegex(ValueError, 'addresses', self._run,
+                                       automatic_removal=kinds)
+        self.assertEqual([], self._writes())
 
     def test_nothing_is_removed_if_no_kind_is_listed(self):
         self._converge()
@@ -708,36 +720,92 @@ class TestReconciler(unittest.TestCase):
         self.assertIn('by hand', held[repr(A4)])
         self.assertIn('deleted after 30 s', held[repr(R1)])
 
-    def test_manual_entry_is_logged_once(self):
-        self._converge()
-        logging.disable(logging.NOTSET)
-        with self.assertLogs(reconciler.LOG, 'WARNING') as logs:
-            for t in range(0, 601, 15):
-                self._run(without(D, A4), at=t,
-                          kinds=None if t % 60 == 0 else ANNOUNCEMENTS,
-                          automatic_removal={'routes', 'announcements'})
-        manual = [line for line in logs.output if ':manual: ' in line]
-        self.assertEqual(1, len(manual), logs.output)
-        self.assertIn(self._manual(A4)[0], manual[0])
+    def test_manual_entry_is_logged_once_per_kind_of_run(self):
+        """A full and a partial run each log an entry when it is new to them.
 
-    def test_manual_address_does_not_make_a_delete_bulk(self):
+        The runs for the announcements do not report the addresses.
+        """
+        for obj, count in ((A4, 1), (N4, 2)):
+            with self.subTest(obj=obj):
+                logging.disable(logging.CRITICAL)
+                self.t = 0
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                logging.disable(logging.NOTSET)
+                with self.assertLogs(reconciler.LOG, 'WARNING') as logs:
+                    for t in range(0, 601, 15):
+                        self._run(without(D, obj), at=t,
+                                  kinds=None if t % 60 == 0
+                                  else ANNOUNCEMENTS,
+                                  automatic_removal={'routes'})
+                manual = [line for line in logs.output if ':manual: ' in line]
+                self.assertEqual(count, len(manual), logs.output)
+                for line in manual:
+                    self.assertIn(self._manual(obj)[0], line)
+
+    def test_manual_address_makes_the_rest_of_its_pool_wait(self):
+        pool = (A6, N6, R1)
+        desired = without(D, *pool)
+        for listed in (base.KINDS, {'routes', 'announcements'}):
+            with self.subTest(listed=listed):
+                self.t = 0
+                self._use(fakes.FakeKernel(), fakes.FakeFrr())
+                self._converge()
+                going = [obj for obj in pool
+                         if obj is not A6 or 'addresses' in listed]
+                for t in range(0, 630, 15):
+                    report = self._run(desired, at=t,
+                                       kinds=None if t % 60 == 0
+                                       else ANNOUNCEMENTS,
+                                       automatic_removal=listed)
+                    self.assertEqual([], self._writes(), t)
+                    self.assertEqual(len(going) if t >= 30 else 0,
+                                     len(report.refused))
+                report = self._run(desired, at=630, automatic_removal=listed)
+                self.assertEqual(
+                    sorted(obj if obj is N6 else repr(obj) for obj in going),
+                    report.deleted)
+                self.assertEqual([] if A6 in going else self._manual(A6),
+                                 report.manual)
+
+    def test_manual_object_counts_as_bulk_for_a_limited_time(self):
         self._converge()
+        listed = {'routes', 'announcements'}
+        self._run_through(without(D, A4), 0, 659, automatic_removal=listed)
         desired = without(D, A4, R1)
-        for t in (0, 31):
-            report = self._run(desired, at=t,
-                               automatic_removal={'routes', 'announcements'})
+        self._run(desired, at=660, automatic_removal=listed)
+        report = self._run(desired, at=690, automatic_removal=listed)
         self.assertEqual([repr(R1)], report.deleted)
         self.assertEqual([], report.refused)
         self.assertEqual(self._manual(A4), report.manual)
 
-    def test_manual_objects_count_in_the_total(self):
+    def test_manual_objects_count_for_the_size_of_a_bulk(self):
         desired = self._own_more_routes()
+        gone = sorted(desired.routes, key=repr)[:3]
+        desired = without(desired, *gone, N4, N6)
+        # Five of eight, although neither kind would go as a whole.
+        for t in (0, 31):
+            report = self._run(desired, at=t, automatic_removal={'routes'})
+        self.assertEqual(3, len(report.refused))
+        self.assertEqual(2, len(report.manual))
+        self.assertEqual([], self._writes())
+
+    def test_manual_object_alone_is_not_refused(self):
+        self._converge()
+        for t in (0, 31):
+            report = self._run(without(D, *D.addresses), at=t,
+                               automatic_removal={'routes', 'announcements'})
+        self.assertEqual([], report.refused)
+        self.assertEqual(3, len(report.manual))
+
+    def test_manual_objects_count_in_the_total(self):
+        desired = without(self._own_more_routes(), *D.announcements)
+        self._run_through(desired, 0, 659, automatic_removal={'routes'})
         # Four of eight are no bulk, four of five would be.
         gone = sorted(desired.routes, key=repr)[:4]
-        desired = without(desired, *gone, *D.announcements)
-        for t in (0, 31):
-            report = self._run(desired, at=t,
-                               automatic_removal={'addresses', 'routes'})
+        desired = without(desired, *gone)
+        for t in (660, 691):
+            report = self._run(desired, at=t, automatic_removal={'routes'})
         self.assertEqual([], report.refused)
         self.assertEqual(sorted(map(repr, gone)), report.deleted)
         self.assertEqual(3, len(report.manual))
@@ -761,23 +829,34 @@ class TestReconciler(unittest.TestCase):
 
     def test_ownership_is_given_up_after_a_manual_removal(self):
         self._converge()
-        # All announcements are unwanted too, and refused: that is no reason
-        # to keep the record of the address.
-        desired = without(D, A4, *D.announcements)
         listed = {'routes', 'announcements'}
         for t in (0, 31):
-            report = self._run(desired, at=t, automatic_removal=listed)
+            report = self._run(without(D, A4), at=t, automatic_removal=listed)
         self.assertEqual(self._manual(A4), report.manual)
         self.k.all_addresses.discard(A4)
-        report = self._run(desired, at=60, automatic_removal=listed)
-        self.assertEqual(3, len(report.refused))
+        report = self._run(without(D, A4), at=60, automatic_removal=listed)
         self.assertEqual([], report.manual + report.deleted + self._writes())
         self.assertEqual(D.addresses - {A4}, self.st.addresses)
         self.assertNotIn(repr(A4), self.st.missing_since)
 
+    def test_manual_address_already_gone_counts_for_bulk_guard(self):
+        # Such as after "netplan apply" while the data is bad.
+        self._converge()
+        listed = {'routes', 'announcements'}
+        desired = without(D, A4, N4)
+        self._run(desired, at=0, automatic_removal=listed)
+        self.k.all_addresses.discard(A4)
+        report = self._run_through(desired, 31, 629, automatic_removal=listed)
+        self.assertEqual([], self._writes() + report.manual)
+        self.assertEqual(1, len(report.refused))
+        self.assertIn(A4, self.st.addresses)
+        report = self._run(desired, at=630, automatic_removal=listed)
+        self.assertEqual([N4], report.deleted)
+        self.assertNotIn(A4, self.st.addresses)
+
     def test_manual_object_that_cannot_be_listed_stays_owned(self):
         self._converge()
-        listed = {'addresses', 'routes'}
+        listed = {'routes'}
         desired = without(D, N4)
         for t, down in ((0, False), (31, False), (60, True), (90, False)):
             self.f.down = down
@@ -842,14 +921,31 @@ class TestReconciler(unittest.TestCase):
         self._converge()
         new = dataclasses.replace(R1, device='br-new')
         desired = dataclasses.replace(D, routes=frozenset({new}))
-        for t in (0, 31):
-            report = self._run(desired, at=t, devices={DEVICE, 'br-new'},
-                               automatic_removal=())
+        args = {'devices': {DEVICE, 'br-new'}, 'automatic_removal': ()}
+        # With R2, which has no replacement, all routes are unwanted.
+        report = self._run_through(desired, 0, 629, **args)
+        self.assertEqual([], self._writes())
+        self.assertEqual(1, len(report.refused))
+        self._assert_mentions(repr(R1), report.refused)
+        report = self._run(desired, at=630, **args)
         self.assertEqual([('del_route', R1), ('add_route', new)],
                          self._writes())
-        # R2 has no replacement.
         self.assertEqual(self._manual(R2), report.manual)
         self.assertEqual({new, R2}, self.st.routes)
+
+    def test_add_is_retried_after_a_move_that_failed(self):
+        self._converge()
+        new = dataclasses.replace(R1, device='br-new')
+        desired = dataclasses.replace(D, routes=frozenset({new, R2}))
+        args = {'devices': {DEVICE, 'br-new'}, 'automatic_removal': ()}
+        self.k.fail_writes = {('add_route', new)}
+        self._run(desired, at=0, **args)
+        for t in (31, 60, 90):
+            self._assert_mentions(repr(new),
+                                  self._run(desired, at=t, **args).errors)
+        self.k.fail_writes = set()
+        report = self._run(desired, at=120, **args)
+        self.assertEqual([repr(new)], report.added)
 
     def test_address_with_another_length_does_not_replace_a_manual_one(self):
         self._converge()

@@ -159,13 +159,37 @@ Some deletes are delayed or not done at all:
   more like bad data than like a change. Every object in the batch, which is
   all that is due at the time, must have been unwanted for the sum of both
   times, so one that joins later makes all of them wait again. Until then the
-  status lists them under ``refused``.
+  status lists them under ``refused``. If a reload shortens
+  ``bulk_removal_hold_time``, what has already waited that long is removed at
+  once.
 * Only the kinds listed in ``automatic_removal`` are removed, by default all.
   Leave ``addresses`` out, for example, so that the gateway address of a pool
-  is never withdrawn without a person. Objects of the other kinds are listed
-  under ``manual`` after ``removal_hold_time`` and stay until somebody removes
-  them by hand. A route still makes way for a new one to the same destination.
-  If you list a kind again, what has waited long enough is removed at once.
+  is never withdrawn without a person. Objects of the other kinds stay until
+  somebody removes them by hand. The status lists them under ``manual``, after
+  ``removal_hold_time`` in ``enforce`` mode and at once, like
+  ``would_delete``, in ``observe`` mode.
+
+  * ``addresses`` can only be listed together with ``routes`` and
+    ``announcements``. Otherwise a pool could stay announced, and attract
+    traffic, without its gateway address. The agent does not start with such a
+    list, and a reload rejects it.
+  * An object that is left to a person still makes others wait as a part of a
+    bulk removal, until it has been unwanted for the sum of both times itself.
+    The announcement of a pool is thus not withdrawn any earlier because
+    ``addresses`` is left out.
+  * There is one exception, which is a change and no removal: a route whose
+    destination is wanted with another next hop or device is replaced or moved
+    whatever the option says. If the new route cannot be added after the old
+    one is gone, the error is reported and every run tries again to add it.
+  * If ``addresses`` is left out, an address whose prefix length has changed is
+    not replaced. Remove the old one by hand. Where it is in the way of the new
+    one, as with IPv6, the error is repeated until then.
+  * If you list a kind again, what has waited long enough is removed at once.
+
+* While the data of the OVN NB database is not synchronised, nothing is deleted
+  and ``refused`` and ``manual`` are empty in the status. They come back
+  afterwards, but only after ``removal_hold_time`` if the gap was so long that
+  the waiting times start over, which is three minutes or more.
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named

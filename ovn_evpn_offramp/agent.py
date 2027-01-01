@@ -75,7 +75,7 @@ class Options:
                        conf.announcement_reconcile_interval),
                    hold_time=conf.removal_hold_time,
                    bulk_hold_time=conf.bulk_removal_hold_time,
-                   automatic_removal=frozenset(conf.automatic_removal),
+                   automatic_removal=config.load_automatic_removal(conf),
                    settings=config.load_settings(conf))
 
     @property
