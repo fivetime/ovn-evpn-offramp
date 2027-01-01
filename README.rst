@@ -178,6 +178,15 @@ find the other program and stop it from doing so. The log does not show how
 often that happens. An entry that the run before had as well is not logged
 again, so the log cannot be used to count repairs.
 
+The agent reads the main routing table once for all routes that it adds in a
+run. If somebody else adds a route to the same destination after that, but with
+another metric, the agent does not notice it before the next run and adds its
+own beside it. The other route is not changed. The next run reports the
+conflict if the other route leads through the same device; one through another
+device is not reported. A route with the same metric makes the kernel refuse
+that of the agent. Before the agent changes or deletes a route, it always looks
+again.
+
 The agent keeps the routes it lists in memory for a moment. It was measured to
 use 52 MiB with a small main routing table, 94 MiB with 5,000 routes and
 364 MiB with 50,000, and up to 579 MiB after many of these had changed. It does

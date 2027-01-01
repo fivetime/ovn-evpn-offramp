@@ -208,15 +208,17 @@ class KernelTestCase(unittest.TestCase):
                    for route in self._many(20).routes}
         self.kernel.add_address(V6)
         with mock.patch.object(kernel, '_main_routes', count_dumps):
-            for desired in (self._many(20), self._many(40),
-                            dataclasses.replace(
-                                self._many(20), routes=frozenset(changed))):
+            # Both families for the list, and one for all that is added, but
+            # one for each that is changed.
+            for desired, count in (
+                    (self._many(20), 3), (self._many(40), 3),
+                    (dataclasses.replace(
+                        self._many(20), routes=frozenset(changed)), 22)):
                 dumps.clear()
                 report = r.run(desired, **args)
                 self.assertEqual(20, len(report.added))
                 self.assertEqual([], report.errors + report.conflicts)
-                # Both families for the list, and one for the changes.
-                self.assertEqual(3, len(dumps))
+                self.assertEqual(count, len(dumps))
         self.assertLessEqual(changed, self.kernel.routes(DEVICE))
 
     def test_batch_notices_its_own_changes(self):
@@ -270,6 +272,47 @@ class KernelTestCase(unittest.TestCase):
             self.assertRaises(kernel.RouteExists, self.kernel.add_route,
                               ROUTE)
             self.assertEqual(before, self._show(DST))
+
+    def test_batch_never_changes_a_route_that_was_taken_over(self):
+        self.kernel.add_address(V6)
+        self.kernel.add_route(ROUTE)
+        with self.kernel.batch():
+            self.kernel.add_route(model.Route('2001:db8:1::/64', VIA, DEVICE))
+            # The table has been read by now, with our route in it.
+            self._ip('-6', 'route', 'replace', DST, 'via',
+                     '2001:db8:ef28:2a00:2:1:0:99', 'dev', DEVICE,
+                     'proto', 'static')
+            before = self._show(DST)
+            self.assertIn('proto static', before)
+            self.assertRaises(kernel.RouteExists, self.kernel.replace_route,
+                              model.Route(DST, OTHER_VIA, DEVICE))
+            self.assertEqual(before, self._show(DST))
+            # Nor is it deleted, or replaced in two steps.
+            for via in (VIA, '2001:db8:ef28:2a00:2:1:0:99'):
+                self.kernel.del_route(model.Route(DST, via, DEVICE))
+            self.assertRaises(kernel.RouteExists, self.kernel.add_route,
+                              model.Route(DST, OTHER_VIA, DEVICE))
+            self.assertEqual(before, self._show(DST))
+
+    def test_batch_adds_beside_a_route_with_another_metric_that_appears(self):
+        """The accepted weakness of reading the table once, see README."""
+        self.kernel.add_address(V6)
+        with self.kernel.batch():
+            self.kernel.add_route(model.Route('2001:db8:1::/64', VIA, DEVICE))
+            self._ip('-6', 'route', 'add', DST, 'via', OTHER_VIA, 'dev',
+                     DEVICE, 'metric', '100', 'proto', 'static')
+            foreign = self._show(DST).strip()
+            self.assertIs(True, self.kernel.add_route(ROUTE))
+        both = self._show(DST)
+        self.assertIn(foreign, both)
+        self.assertEqual(1, both.count('proto 201'))
+        self.assertEqual({ROUTE, model.Route(DST, OTHER_VIA, DEVICE)},
+                         {route for route in self.kernel.routes(DEVICE)
+                          if route.dst == DST})
+        # The next one notices.
+        with self.kernel.batch():
+            self.assertRaises(kernel.RouteExists, self.kernel.add_route,
+                              ROUTE)
 
     def _show(self, dst):
         return self._ip('-d', '-6' if ':' in dst else '-4', 'route', 'show',

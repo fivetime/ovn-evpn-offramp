@@ -481,7 +481,11 @@ class Kernel(base.Backend):
 
     @contextlib.contextmanager
     def batch(self):
-        """Read the main table once for all routes that are added in it."""
+        """Read the main table once for all routes that are added in it.
+
+        The kernel never overwrites a route for an add. Changing and deleting
+        one always look again.
+        """
         self._tables = {}
         try:
             yield
@@ -659,8 +663,10 @@ class Kernel(base.Backend):
         action = 'replace route %s via %s' % (route.dst, route.via)
         with _netlink(route.device, action) as (ipr, index):
             args = _route_args(route, index)
-            existing = self._known_routes_to(ipr, args)
             self._outdate_route(args)
+            # Unlike an add, a replace takes the place of whatever is there,
+            # so what was read earlier in the batch is not good enough.
+            existing = _routes_to(ipr, args)
             if not existing:
                 # Exclusive, should somebody add one since we looked.
                 ipr.route('add', proto=ROUTE_PROTO, **args)

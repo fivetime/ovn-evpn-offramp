@@ -115,7 +115,8 @@ class Backend:
         """Return a context manager for the calls of one reconciliation.
 
         Within it, a backend may look once at the target and use that for
-        several changes, as long as it allows for those it makes itself.
+        several changes, as long as it allows for those it makes itself. What
+        could overwrite or remove an object of somebody else needs a new look.
         """
         yield
 
