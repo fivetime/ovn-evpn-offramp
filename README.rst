@@ -1,33 +1,75 @@
-=============
+================
 ovn-evpn-offramp
-=============
+================
 
-ovn-evpn-offramp is a small agent for the egress gateway of an OVN deployment. It
-subscribes to the OVN Northbound database and keeps the gateway addresses of
-the address pools, the routes to the tenant IPv6 networks and the BGP
-``network`` statements of FRR up to date. It never writes to the database, and
-it only removes what it added itself. It is derived from ovn-bgp-agent.
+**ovn-evpn-offramp** is a declarative egress gateway reconciler between an OVN
+overlay and underlay backends (**kernel/FRR**, **VPP/Bird**, or **physical
+switches**).
+
+It acts as the first-hop handoff point from the OVN overlay into the underlay
+network, managing three object kinds -- **addresses**, **routes**, and
+**announcements** -- while leaving outer border responsibilities (DDoS
+scrubbing, ISP peering, upstream routing) to dedicated border devices.
+
+.. code-block:: text
+
+    OVN Overlay (NB DB)
+            | (read-only watch + snapshots)
+    +-------v-----------------------------------+
+    |            ovn-evpn-offramp               |
+    |  Reconciler + Safety Guards + Event Loop  |
+    +-------+---------------+-------------------+
+            |               |
+    +-------v---+     +-----v-------+
+    |  kernel   |     |     frr     |   (pluggable across kernel/FRR,
+    | addr/route|     | announce    |    VPP/Bird, and physical switches)
+    +-----------+     +-------------+
+
+Backends
+========
+
+Every backend manages the same three object kinds -- **addresses**, **routes**,
+and **announcements**. Only kernel / FRR is implemented so far; the other two
+rows are planned:
+
++-----------------+---------------------------+---------------------------+--------------------+
+| Backend         | Gateway addresses         | Tenant IPv6 routes        | Pool announcements |
++=================+===========================+===========================+====================+
+| kernel / FRR    | Kernel bridge             | Kernel routing table      | FRR                |
++-----------------+---------------------------+---------------------------+--------------------+
+| VPP / Bird      | VPP L3 (Bird ``vppevpn``) | VPP FIB (Bird ``vppfib``) | Bird               |
++-----------------+---------------------------+---------------------------+--------------------+
+| Physical switch | Switch L3 interface       | Switch static routes      | Switch BGP         |
++-----------------+---------------------------+---------------------------+--------------------+
+
+Highlights
+==========
+
+* **Pluggable backends per object kind**: independently assign ``addresses``,
+  ``routes``, and ``announcements`` to backends via configuration
+  (``[offramp] address_backend / route_backend / announcement_backend``).
+  Adding a new backend only requires implementing the ``Backend`` interface
+  and passing the contract test suite.
+* **Event-driven reconciliation**: backend watches (e.g. netlink for
+  ``kernel``) trigger debounced re-reconciles within seconds when external
+  changes occur, backed by periodic full reconciles as a safety net.
+* **Strict safety guards**: ownership tracking, delayed deletion, bulk-change
+  protection, strict deletion order (announcements -> routes -> addresses),
+  and read-only OVN NB access. Never saves running config as startup config
+  and never modifies objects it does not own.
+* **Multi-target architecture**: each target maintains its own backends,
+  settings, state file, and reconciler, sharing a single OVN NB snapshot.
+
+Configuration
+=============
 
 The agent reads an INI file given with ``--config-file``; every option is
 described in the sample ``etc/ovn-evpn-offramp.conf.sample``. It starts in
 ``observe`` mode, which only reports the changes it would make, until ``mode``
 is set to ``enforce``.
 
-To run the unit tests and the style checks, use ``tox -e py3,pep8``. The
-functional tests need root and change network devices, so they must run in a
-throwaway network namespace. It has no access to the network, so create the
-environment before entering it::
-
-    tox -e functional --notest
-    unshare -n .tox/functional/bin/python -m unittest discover \
-        -s ovn_evpn_offramp/tests/functional -t .
-
-The tests of the database client need ``ovsdb-server`` and the schema of the
-OVN Northbound database, whose path can be given in ``OVN_NB_SCHEMA``; they are
-skipped without them.
-
 Deployment
-----------
+==========
 
 Install the agent into a virtual environment of its own, from a checkout of
 this repository::
@@ -36,8 +78,8 @@ this repository::
     /opt/ovn-evpn-offramp/bin/pip install .
 
 Copy ``etc/ovn-evpn-offramp.conf.sample`` to
-``/etc/ovn-evpn-offramp/ovn-evpn-offramp.conf`` and replace the example values. Keep
-``mode = observe`` for now. ``bgp_as`` in the ``[frr]`` section is the AS
+``/etc/ovn-evpn-offramp/ovn-evpn-offramp.conf`` and replace the example values.
+Keep ``mode = observe`` for now. ``bgp_as`` in the ``[frr]`` section is the AS
 number of the BGP router in the FRR configuration. The agent runs as root
 without the right to override file permissions, so root must own the files it
 reads, such as the private key.
@@ -71,8 +113,8 @@ one before is not recorded again, so the time shown may be that of an earlier
 run.
 
 If that is right, set ``mode = enforce``. Changes to the configuration are
-applied with ``systemctl reload ovn-evpn-offramp``; if the file is not valid, the
-previous configuration stays in effect and an error is logged. Options that
+applied with ``systemctl reload ovn-evpn-offramp``; if the file is not valid,
+the previous configuration stays in effect and an error is logged. Options that
 the sample marks as such need a restart instead.
 
 Stopping, restarting, upgrading or reloading the agent never changes the
@@ -80,7 +122,7 @@ kernel or FRR by itself. While it is stopped, everything it has added stays.
 Only one agent can run with a state file: a second one refuses to start.
 
 Operations
-----------
+==========
 
 What the agent adds is not in the configuration files of the system, so other
 tools can remove it. The agent puts it back, but not at once. The kernel tells
@@ -112,11 +154,11 @@ Some deletes are delayed or not done at all:
 
 * The gateway address of a pool is only removed after ``removal_hold_time``
   plus ten minutes. The same holds if everything the agent owns of a kind
-  (addresses, routes or announcements), or a large part of all it owns, is to go at
-  once: that looks more like bad data than like a change. Every object in the
-  batch, which is all that is due at the time, must have been unwanted for the
-  hold time plus ten minutes, so one that joins later makes all of them wait
-  again. Until then the status lists them under ``refused``.
+  (addresses, routes or announcements), or a large part of all it owns, is to
+  go at once: that looks more like bad data than like a change. Every object in
+  the batch, which is all that is due at the time, must have been unwanted for
+  the hold time plus ten minutes, so one that joins later makes all of them
+  wait again. Until then the status lists them under ``refused``.
 * If tenant networks of several routers overlap, no new route is added for
   them. A route that the agent has added before stays as it is until the
   overlap is gone, and is listed under ``contested``; the routers are named
@@ -135,3 +177,28 @@ The state file decides what may be removed:
 * FRR does not record who has entered a ``network`` statement. If you enter one
   again that the agent owns, for example to add a route-map, it still belongs
   to the agent, which removes it with ``no network`` when the pool is gone.
+
+Tests
+=====
+
+To run the unit tests and the style checks, use ``tox -e py3,pep8``. The
+functional tests need root and change network devices, so they must run in a
+throwaway network namespace. It has no access to the network, so create the
+environment before entering it::
+
+    tox -e functional --notest
+    unshare -n .tox/functional/bin/python -m unittest discover \
+        -s ovn_evpn_offramp/tests/functional -t .
+
+The tests of the database client need ``ovsdb-server`` and the schema of the
+OVN Northbound database, whose path can be given in ``OVN_NB_SCHEMA``; they are
+skipped without them.
+
+Meta
+====
+
+* Free software: Apache-2.0 license
+* Source: https://github.com/fivetime/ovn-evpn-offramp
+* Derived from https://github.com/openstack/ovn-bgp-agent. The purpose and the
+  code are different by now and upstream is no longer followed; the old code
+  is only in the git history.
